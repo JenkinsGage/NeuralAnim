@@ -1120,11 +1120,15 @@ def _slice_clip_to_state(
     cfg: AugmentConfig,
     rng: random.Random,
     deterministic: bool = False,
+    frame_index: int | None = None,
 ) -> tuple[ClipState, Tensor]:
     """Slice a T-frame window from LoadedClip into a working ClipState + frame indices."""
     T_src = clip.num_frames
     if target_T == 1:
-        t0 = 0 if deterministic else rng.randint(0, T_src - 1)
+        if frame_index is not None:
+            t0 = max(0, min(int(frame_index), T_src - 1))
+        else:
+            t0 = 0 if deterministic else rng.randint(0, T_src - 1)
         idx = torch.tensor([t0], dtype=torch.long)
     elif T_src >= target_T:
         t0 = 0 if deterministic else rng.randint(0, T_src - target_T)
@@ -1280,9 +1284,12 @@ def build_clip_sample(
     rng: random.Random,
     deterministic: bool = False,
     apply_tag_dropout: bool = False,
+    frame_index: int | None = None,
 ) -> dict[str, Tensor]:
     """Slice a T-frame window, apply online kinematic & topology-breaking augmentations, and pack."""
-    state, _ = _slice_clip_to_state(clip, target_T, cfg, rng, deterministic=deterministic)
+    state, _ = _slice_clip_to_state(
+        clip, target_T, cfg, rng, deterministic=deterministic, frame_index=frame_index
+    )
 
     if cfg.enable_kinematic_aug and not deterministic:
         # 1. Yaw rotation

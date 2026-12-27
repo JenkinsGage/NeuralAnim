@@ -706,6 +706,41 @@ class RunMonitor:
 # ---------------------------------------------------------------------------
 
 
+def _select_stratified_val_clips(val_clips: Sequence[LoadedClip], max_clips: int) -> list[LoadedClip]:
+    """Deterministically select a morphology-stratified subset of held-out validation clips."""
+    if len(val_clips) <= max_clips:
+        return list(val_clips)
+    by_morph: dict[int, list[LoadedClip]] = {}
+    for c in val_clips:
+        by_morph.setdefault(int(c.rig_morphology_id), []).append(c)
+    # Round-robin across morphology buckets, evenly strided within each bucket
+    selected: list[LoadedClip] = []
+    morph_keys = sorted(by_morph.keys())
+    cursors = {m: 0 for m in morph_keys}
+    strides = {m: max(1, len(by_morph[m]) // max(1, max_clips // max(len(morph_keys), 1))) for m in morph_keys}
+    while len(selected) < max_clips:
+        progressed = False
+        for m in morph_keys:
+            if len(selected) >= max_clips:
+                break
+            bucket = by_morph[m]
+            idx = cursors[m]
+            if idx < len(bucket):
+                selected.append(bucket[idx])
+                cursors[m] = idx + strides[m]
+                progressed = True
+        if not progressed:
+            break
+    if len(selected) < max_clips:
+        seen = {id(c) for c in selected}
+        for c in val_clips:
+            if id(c) not in seen:
+                selected.append(c)
+                if len(selected) >= max_clips:
+                    break
+    return selected
+
+
 @torch.no_grad()
 def evaluate_zero_shot_val(
     model: RigFlowTransformer,
@@ -715,22 +750,31 @@ def evaluate_zero_shot_val(
     eval_T: int = 16,
     autopose_steps: int = 6,
     inbetween_steps: int = 30,
-    max_val_clips: int = 16,
+    max_val_clips: int = 32,
     preview_out: Path | None = None,
     seed: int = 2026,
 ) -> dict[str, float]:
     """Held-out zero-shot rig validation reporting all 5 Milestone 3 metrics."""
     model.eval()
-    subset = list(val_clips[:max_val_clips])
+    subset = _select_stratified_val_clips(val_clips, max_val_clips)
     if not subset:
         return {}
 
-    # 1. Auto-Poser validation (T=1, 6-step Euler, major-chain weighted pins)
+    # 1. Auto-Poser validation (T=1 on mid-clip active poses `num_frames // 2`, 6-step Euler)
     samples_t1 = [
-        build_clip_sample(c, target_T=1, cfg=aug_cfg, rng=random.Random(seed + i), deterministic=True)
+        build_clip_sample(
+            c,
+            target_T=1,
+            cfg=aug_cfg,
+            rng=random.Random(seed + i),
+            deterministic=True,
+            frame_index=c.num_frames // 2,
+        )
         for i, c in enumerate(subset)
     ]
     b_t1 = {k: v.to(device) for k, v in collate_rig_batch(samples_t1).items()}
+    val_gen_t1 = torch.Generator(device=device).manual_seed(seed + 11)
+    x_init_t1 = torch.randn(b_t1["x"].shape, device=device, dtype=torch.float32, generator=val_gen_t1)
 
     with torch.amp.autocast(
         device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")
@@ -743,6 +787,7 @@ def evaluate_zero_shot_val(
             chain_ids=b_t1["chain_ids"],
             joint_mask=b_t1["joint_mask"],
             num_steps=autopose_steps,
+            x_init=x_init_t1,
             clamp_keyframes=False,
             rig_morphology_id=b_t1["rig_morphology_id"],
             rig_build_id=b_t1["rig_build_id"],
@@ -771,6 +816,8 @@ def evaluate_zero_shot_val(
         for i, c in enumerate(subset)
     ]
     b_seq = {k: v.to(device) for k, v in collate_rig_batch(samples_seq).items()}
+    val_gen_seq = torch.Generator(device=device).manual_seed(seed + 22)
+    x_init_seq = torch.randn(b_seq["x"].shape, device=device, dtype=torch.float32, generator=val_gen_seq)
 
     with torch.amp.autocast(
         device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")
@@ -783,6 +830,7 @@ def evaluate_zero_shot_val(
             chain_ids=b_seq["chain_ids"],
             joint_mask=b_seq["joint_mask"],
             num_steps=inbetween_steps,
+            x_init=x_init_seq,
             clamp_keyframes=True,
             rig_morphology_id=b_seq["rig_morphology_id"],
             rig_build_id=b_seq["rig_build_id"],
@@ -1089,6 +1137,8 @@ def _train(args: argparse.Namespace, ctx: dict[str, Any]) -> dict[str, Any]:
     num_workers = max(0, int(args.num_workers))
     compile_backend = "none"
     if args.compile and device.type == "cuda":
+        # Allow all 3 J buckets x 2 T modes x 2 twin modes (<=12 graphs) to stay compiled
+        torch._dynamo.config.cache_size_limit = max(32, int(torch._dynamo.config.cache_size_limit))
         try:
             import triton  # type: ignore[import-not-found]  # noqa: F401
 
