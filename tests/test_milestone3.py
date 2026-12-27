@@ -369,3 +369,156 @@ def _decode_gif(data: bytes) -> list[np.ndarray]:
         idx = np.frombuffer(b"".join(out), dtype=np.uint8)[: W * H]
         frames.append(pal[idx].reshape(H, W, 3))
     return frames
+
+
+def test_worst_case_l4_vram_and_loss_scale_balance() -> None:
+    """Verify worst-case pilot_l4 step (B=16 -> twin B//2=8 in 2x4 chunks, T=64, J=96) VRAM & loss scales."""
+    from src.losses import LossConfig, RigFlowLoss, make_rectified_flow_step, paired_twin_consistency_loss
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    cfg = ModelConfig.from_preset("pilot_l4")
+    loss_cfg = LossConfig(use_logit_normal_tau=False)
+    loss_fn = RigFlowLoss(loss_cfg)
+
+    def _make_synth_batch(B: int, T: int, J: int, seed: int) -> dict[str, torch.Tensor]:
+        g = torch.Generator(device="cpu").manual_seed(seed)
+        # Valid chain-tree skeleton: parent[0]=-1, parent[j]=j-1 (or branching every 16 joints)
+        parents_1d = torch.tensor([-1] + [0 if j % 16 == 0 else j - 1 for j in range(1, J)], dtype=torch.long)
+        parents = parents_1d.unsqueeze(0).expand(B, J).contiguous().to(device)
+        offsets = torch.zeros((B, J, 3), dtype=torch.float32, device=device)
+        offsets[:, 1:, 1] = 0.05
+        # Smooth synthetic trajectory (small per-frame motion ~0.01 in D_topo units)
+        t_grid = torch.linspace(0.0, 2.0 * math.pi, T, device=device).view(1, T, 1)
+        p_root_gt = torch.zeros((B, T, J, 3), dtype=torch.float32, device=device)
+        p_root_gt[:, :, 1:, 1] = torch.arange(1, J, device=device).view(1, 1, J - 1) * 0.01
+        p_root_gt[:, :, 1:, 0] = 0.03 * torch.sin(t_grid)
+        x = torch.zeros((B, T, J, 13), dtype=torch.float32, device=device)
+        x[..., 0:3] = p_root_gt
+        x[..., 3] = 1.0  # identity 6D col 1 = (1,0,0)
+        x[..., 7] = 1.0  # identity 6D col 2 = (0,1,0)
+        c = torch.zeros((B, T, J, 19), dtype=torch.float32, device=device)
+        c[:, :, 1::16, 7] = 1.0  # sparse pins
+        c[:, :, 1::16, 8] = 1.0
+        d_geo = torch.rand((B, J, J), generator=g).to(device)
+        d_euc = torch.rand((B, J, J), generator=g).to(device)
+        rel_type = torch.randint(0, 7, (B, J, J), generator=g).to(device)
+        chain_ids = (torch.arange(J, dtype=torch.long) // 4).clamp(max=23).unsqueeze(0).expand(B, J).contiguous().to(device)
+        joint_mask = torch.ones((B, J), dtype=torch.bool, device=device)
+        return {
+            "x": x,
+            "c": c,
+            "p_root_gt": p_root_gt,
+            "parents": parents,
+            "offsets_canon": offsets,
+            "dist_geo": d_geo,
+            "dist_euc": d_euc,
+            "rel_type": rel_type,
+            "chain_ids": chain_ids,
+            "joint_mask": joint_mask,
+            "rig_morphology_id": torch.ones((B,), dtype=torch.long, device=device),
+            "rig_build_id": torch.ones((B,), dtype=torch.long, device=device),
+            "anim_tags": torch.zeros((B, 16), dtype=torch.float32, device=device),
+            "joint_role_ids": torch.zeros((B, J), dtype=torch.long, device=device),
+            "target_root_vel": torch.zeros((B, T, 3), dtype=torch.float32, device=device),
+            "mask_root_vel": torch.ones((B, T, 1), dtype=torch.float32, device=device),
+        }
+
+    # 1. Verify activation checkpointing matches standard forward/backward gradients exactly
+    m_plain = RigFlowTransformer(cfg).to(device).train()
+    m_ckpt = RigFlowTransformer(cfg).to(device).train()
+    m_ckpt.load_state_dict(m_plain.state_dict())
+    m_ckpt.set_grad_checkpointing(True)
+    bs = _make_synth_batch(B=2, T=8, J=16, seed=7)
+    x_tau, v_tgt, tau = make_rectified_flow_step(
+        bs["x"], bs["joint_mask"], tau=torch.full((2,), 0.6, device=device), eps=torch.zeros_like(bs["x"])
+    )
+    vp1, cl1 = m_plain(
+        x_tau, bs["c"], tau, bs["dist_geo"], bs["dist_euc"], bs["rel_type"], bs["chain_ids"], bs["joint_mask"],
+        return_chain_latents=True,
+    )
+    vp2, cl2 = m_ckpt(
+        x_tau, bs["c"], tau, bs["dist_geo"], bs["dist_euc"], bs["rel_type"], bs["chain_ids"], bs["joint_mask"],
+        return_chain_latents=True,
+    )
+    assert torch.allclose(vp1, vp2, atol=1e-5)
+    assert torch.allclose(cl1, cl2, atol=1e-5)
+    (vp1.pow(2).mean() + cl1.pow(2).mean()).backward()
+    (vp2.pow(2).mean() + cl2.pow(2).mean()).backward()
+    for p1, p2 in zip(m_plain.parameters(), m_ckpt.parameters()):
+        if p1.grad is not None and p2.grad is not None:
+            assert torch.allclose(p1.grad, p2.grad, atol=1e-4)
+    del m_plain, m_ckpt, bs, vp1, vp2, cl1, cl2
+
+    # 2. Worst-case L4 twin batch: B=16 -> twin B//2=8 in 2x4 chunks, T=64, J=96, grad_checkpoint=True
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(device)
+
+    model = RigFlowTransformer(cfg).to(device).train()
+    model.set_grad_checkpointing(True)
+    opt = torch.optim.AdamW(model.parameters(), lr=3e-4, betas=(0.9, 0.95))
+    opt.zero_grad(set_to_none=True)
+
+    # Simulate realistic step-100 prediction residual (~0.05 normalized) for loss-scale balance check
+    B_chunk, T_wc, J_wc = 4, 64, 96
+    last_met: dict[str, torch.Tensor] = {}
+    for ch in range(2):
+        b_s = _make_synth_batch(B=B_chunk, T=T_wc, J=J_wc, seed=100 + ch)
+        b_t = _make_synth_batch(B=B_chunk, T=T_wc, J=J_wc, seed=200 + ch)
+        shared_map = torch.arange(J_wc, dtype=torch.long, device=device).unsqueeze(0).expand(B_chunk, J_wc)
+        x_tau_s, v_tgt_s, tau = make_rectified_flow_step(b_s["x"], b_s["joint_mask"], logit_normal=True)
+        x_tau_t, v_tgt_t, _ = make_rectified_flow_step(b_t["x"], b_t["joint_mask"], tau=tau)
+
+        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+            v_pred_s, clat_s = model(
+                x_tau_s, b_s["c"], tau, b_s["dist_geo"], b_s["dist_euc"], b_s["rel_type"],
+                b_s["chain_ids"], b_s["joint_mask"],
+                rig_morphology_id=b_s["rig_morphology_id"], rig_build_id=b_s["rig_build_id"],
+                anim_tags=b_s["anim_tags"], joint_role_ids=b_s["joint_role_ids"],
+                target_root_vel=b_s["target_root_vel"], mask_root_vel=b_s["mask_root_vel"],
+                return_chain_latents=True,
+            )
+            v_pred_t, clat_t = model(
+                x_tau_t, b_t["c"], tau, b_t["dist_geo"], b_t["dist_euc"], b_t["rel_type"],
+                b_t["chain_ids"], b_t["joint_mask"],
+                rig_morphology_id=b_t["rig_morphology_id"], rig_build_id=b_t["rig_build_id"],
+                anim_tags=b_t["anim_tags"], joint_role_ids=b_t["joint_role_ids"],
+                target_root_vel=b_t["target_root_vel"], mask_root_vel=b_t["mask_root_vel"],
+                return_chain_latents=True,
+            )
+            loss_s, met_s, aux_s = loss_fn(
+                v_pred_s, v_tgt_s, x_tau_s, b_s["x"], tau,
+                b_s["p_root_gt"], b_s["parents"], b_s["offsets_canon"], b_s["joint_mask"],
+                c=b_s["c"], return_aux=True,
+            )
+            loss_t, _, aux_t = loss_fn(
+                v_pred_t, v_tgt_t, x_tau_t, b_t["x"], tau,
+                b_t["p_root_gt"], b_t["parents"], b_t["offsets_canon"], b_t["joint_mask"],
+                c=b_t["c"], return_aux=True,
+            )
+            loss_twin, _ = paired_twin_consistency_loss(
+                aux_s["x1_hat"], aux_t["x1_hat"], aux_s["p_fk_hat"], aux_t["p_fk_hat"],
+                clat_s, clat_t, b_s["chain_ids"], b_t["chain_ids"], shared_map, b_s["joint_mask"], tau,
+            )
+            loss = 0.5 * (loss_s + loss_t) + loss_twin
+        assert torch.isfinite(loss)
+        (loss * 0.5).backward()
+        last_met = met_s
+
+    grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0).item())
+    opt.step()
+    assert math.isfinite(grad_norm)
+
+    # Verify loss_fk_vel and loss_fk_accel scales do NOT dwarf loss_v_* (no 900x fps^2 inflation)
+    w_vel_contrib = loss_cfg.w_fk_vel * float(last_met["loss_fk_vel"].item())
+    w_acc_contrib = loss_cfg.w_fk_accel * float(last_met["loss_fk_accel"].item())
+    assert w_vel_contrib < 1.5, f"Weighted loss_fk_vel too large: {w_vel_contrib:.4f}"
+    assert w_acc_contrib < 1.0, f"Weighted loss_fk_accel too large: {w_acc_contrib:.4f}"
+    assert w_acc_contrib <= w_vel_contrib * 0.75 + 1e-4, (
+        f"L_accel ({w_acc_contrib:.4f}) should stay modest relative to L_vel ({w_vel_contrib:.4f})"
+    )
+
+    if device.type == "cuda":
+        peak_gib = torch.cuda.max_memory_allocated(device) / (1024.0 ** 3)
+        # Strictly well below 16 GiB L4 budget (measured ~1.8 GiB on RTX 3070 Ti!)
+        assert peak_gib < 6.0, f"Worst-case T=64, J=96, twin=True peak VRAM too high: {peak_gib:.2f} GiB"

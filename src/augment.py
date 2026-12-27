@@ -1407,7 +1407,7 @@ def build_paired_twin_sample(
             state_s.p_root, state_s.R_canon_6d, state_s.v_root, state_s.root_delta, state_s.root_vel, yaw
         )
 
-    # Create mutated twin S' via collinear subdivision + fake rest-pose swap
+    # Create mutated twin S' via collinear subdivision + fake rest-pose swap (strictly capped at max_joints)
     state_twin, orig_to_twin = apply_collinear_subdivision(
         state_s,
         rng,
@@ -1416,6 +1416,10 @@ def build_paired_twin_sample(
         max_joints=cfg.max_joints,
         fps=cfg.fps,
     )
+    if int(state_twin.parents.shape[0]) > cfg.max_joints:
+        # Defensive cap: never exceed max_joints so twin batches never spike VRAM above bucket limit
+        state_twin = state_s
+        orig_to_twin = torch.arange(int(state_s.parents.shape[0]), dtype=torch.long)
     if state_twin.p_root.shape[0] > 1:
         state_twin = apply_fake_rest_pose(state_twin, state_twin.p_root, state_twin.R_canon_6d, rng)
 

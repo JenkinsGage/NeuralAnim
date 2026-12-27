@@ -938,8 +938,19 @@ def _train(args: argparse.Namespace, ctx: dict[str, Any]) -> dict[str, Any]:
 
     cfg = ModelConfig.from_preset(args.config)
     model = RigFlowTransformer(cfg).to(device)
+    use_grad_ckpt = (
+        True
+        if args.grad_checkpoint
+        else (False if args.no_grad_checkpoint else (args.config == "pilot_l4"))
+    )
+    model.set_grad_checkpointing(use_grad_ckpt)
     ema = ModelEMA(model, decay=args.ema_decay)
-    print(f"RigFlowTransformer params: {model.num_parameters():,} ({model.num_parameters() / 1e6:.2f}M)")
+    grad_accum = max(1, int(args.grad_accum))
+    print(
+        f"RigFlowTransformer params: {model.num_parameters():,} ({model.num_parameters() / 1e6:.2f}M) | "
+        f"grad_checkpoint={use_grad_ckpt} | batch_size={args.batch_size} x grad_accum={grad_accum} "
+        f"(eff_B={args.batch_size * grad_accum})"
+    )
 
     if args.compile and device.type == "cuda":
         model = torch.compile(model)  # type: ignore[assignment]
@@ -1029,7 +1040,119 @@ def _train(args: argparse.Namespace, ctx: dict[str, Any]) -> dict[str, Any]:
     last_val_metrics: dict[str, float] = {}
     rng = random.Random(args.seed + start_step)
 
+    def _backward_twin_chunk(chunk_idxs: Sequence[int], target_T: int, loss_scale: float) -> dict[str, float]:
+        s_list, t_list, map_list = [], [], []
+        for idx in chunk_idxs:
+            s_item, t_item, m_item = build_paired_twin_sample(
+                train_clips[idx], target_T=target_T, cfg=aug_cfg, rng=rng, apply_tag_dropout=True
+            )
+            s_list.append(s_item)
+            t_list.append(t_item)
+            map_list.append(m_item)
+        b_s = {k: v.to(device, non_blocking=True) for k, v in collate_rig_batch(s_list).items()}
+        b_t = {k: v.to(device, non_blocking=True) for k, v in collate_rig_batch(t_list).items()}
+        shared_map = _collate_twin_mappings(map_list, b_s["x"].shape[2]).to(device)
+
+        x_tau_s, v_tgt_s, tau = make_rectified_flow_step(b_s["x"], b_s["joint_mask"], logit_normal=True)
+        x_tau_t, v_tgt_t, _ = make_rectified_flow_step(b_t["x"], b_t["joint_mask"], tau=tau)
+
+        with torch.amp.autocast(
+            device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")
+        ):
+            v_pred_s, clat_s = model(
+                x_tau=x_tau_s, c=b_s["c"], tau=tau,
+                d_geo=b_s["dist_geo"], d_euc=b_s["dist_euc"], rel_type=b_s["rel_type"],
+                chain_ids=b_s["chain_ids"], joint_mask=b_s["joint_mask"],
+                rig_morphology_id=b_s["rig_morphology_id"], rig_build_id=b_s["rig_build_id"],
+                anim_tags=b_s["anim_tags"], joint_role_ids=b_s["joint_role_ids"],
+                target_root_vel=b_s["target_root_vel"], mask_root_vel=b_s["mask_root_vel"],
+                return_chain_latents=True,
+            )
+            v_pred_t, clat_t = model(
+                x_tau=x_tau_t, c=b_t["c"], tau=tau,
+                d_geo=b_t["dist_geo"], d_euc=b_t["dist_euc"], rel_type=b_t["rel_type"],
+                chain_ids=b_t["chain_ids"], joint_mask=b_t["joint_mask"],
+                rig_morphology_id=b_t["rig_morphology_id"], rig_build_id=b_t["rig_build_id"],
+                anim_tags=b_t["anim_tags"], joint_role_ids=b_t["joint_role_ids"],
+                target_root_vel=b_t["target_root_vel"], mask_root_vel=b_t["mask_root_vel"],
+                return_chain_latents=True,
+            )
+            loss_s, met_s, aux_s = loss_fn(
+                v_pred_s, v_tgt_s, x_tau_s, b_s["x"], tau,
+                b_s["p_root_gt"], b_s["parents"], b_s["offsets_canon"], b_s["joint_mask"],
+                c=b_s["c"],
+                return_aux=True,
+            )
+            loss_t, _met_t, aux_t = loss_fn(
+                v_pred_t, v_tgt_t, x_tau_t, b_t["x"], tau,
+                b_t["p_root_gt"], b_t["parents"], b_t["offsets_canon"], b_t["joint_mask"],
+                c=b_t["c"],
+                return_aux=True,
+            )
+            loss_twin, met_twin = paired_twin_consistency_loss(
+                x1_hat_s=aux_s["x1_hat"],
+                x1_hat_twin=aux_t["x1_hat"],
+                p_fk_s=aux_s["p_fk_hat"],
+                p_fk_twin=aux_t["p_fk_hat"],
+                chain_latents_s=clat_s,
+                chain_latents_twin=clat_t,
+                chain_ids_s=b_s["chain_ids"],
+                chain_ids_twin=b_t["chain_ids"],
+                shared_orig_to_twin=shared_map,
+                joint_mask_s=b_s["joint_mask"],
+                tau=tau,
+                w_chain=loss_cfg.w_twin_chain,
+                w_traj=loss_cfg.w_twin_traj,
+            )
+            loss = 0.5 * (loss_s + loss_t) + loss_twin
+        assert torch.isfinite(loss), f"Non-finite twin loss at step {step + 1}"
+        (loss * loss_scale).backward()
+        return {k: float(v.item()) for k, v in {**met_s, **met_twin}.items()}
+
+    def _backward_std_chunk(chunk_idxs: Sequence[int], target_T: int, loss_scale: float) -> dict[str, float]:
+        samples = [
+            build_clip_sample(
+                train_clips[idx], target_T=target_T, cfg=aug_cfg, rng=rng,
+                deterministic=False, apply_tag_dropout=True,
+            )
+            for idx in chunk_idxs
+        ]
+        batch = {k: v.to(device, non_blocking=True) for k, v in collate_rig_batch(samples).items()}
+        x_tau, v_tgt, tau = make_rectified_flow_step(batch["x"], batch["joint_mask"], logit_normal=True)
+
+        with torch.amp.autocast(
+            device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")
+        ):
+            v_pred = model(
+                x_tau=x_tau, c=batch["c"], tau=tau,
+                d_geo=batch["dist_geo"], d_euc=batch["dist_euc"], rel_type=batch["rel_type"],
+                chain_ids=batch["chain_ids"], joint_mask=batch["joint_mask"],
+                rig_morphology_id=batch["rig_morphology_id"], rig_build_id=batch["rig_build_id"],
+                anim_tags=batch["anim_tags"], joint_role_ids=batch["joint_role_ids"],
+                target_root_vel=batch["target_root_vel"], mask_root_vel=batch["mask_root_vel"],
+            )
+            loss, metrics = loss_fn(
+                v_pred, v_tgt, x_tau, batch["x"], tau,
+                batch["p_root_gt"], batch["parents"], batch["offsets_canon"], batch["joint_mask"],
+                c=batch["c"],
+            )
+        assert torch.isfinite(loss), f"Non-finite loss at step {step + 1}"
+        (loss * loss_scale).backward()
+        return {k: float(v.item()) for k, v in metrics.items()}
+
+    def _split_chunks(idxs: Sequence[int], n_chunks: int) -> list[list[int]]:
+        n_chunks = max(1, min(n_chunks, len(idxs)))
+        size = math.ceil(len(idxs) / n_chunks)
+        return [list(idxs[i : i + size]) for i in range(0, len(idxs), size)]
+
     model.train()
+    optimizer.zero_grad(set_to_none=True)
+    accum_count = 0
+    accum_metrics_sum: dict[str, float] = {}
+    accum_metrics_cnt: dict[str, int] = {}
+    accum_used_twin = False
+    accum_last_T = 1
+
     while step < args.steps:
         sampler.set_epoch(epoch)
         epoch += 1
@@ -1038,126 +1161,74 @@ def _train(args: argparse.Namespace, ctx: dict[str, Any]) -> dict[str, Any]:
                 break
 
             use_twin = (rng.random() < args.twin_prob) and (not args.no_aug)
-            optimizer.zero_grad(set_to_none=True)
+            max_j_in_batch = max(train_clips[idx].num_joints for idx in clip_idxs)
+            is_heavy = (target_T >= 48) or (max_j_in_batch > 64)
 
             if use_twin:
-                s_list, t_list, map_list = [], [], []
-                for idx in clip_idxs:
-                    s_item, t_item, m_item = build_paired_twin_sample(
-                        train_clips[idx], target_T=target_T, cfg=aug_cfg, rng=rng, apply_tag_dropout=True
-                    )
-                    s_list.append(s_item)
-                    t_list.append(t_item)
-                    map_list.append(m_item)
-                b_s = {k: v.to(device, non_blocking=True) for k, v in collate_rig_batch(s_list).items()}
-                b_t = {k: v.to(device, non_blocking=True) for k, v in collate_rig_batch(t_list).items()}
-                shared_map = _collate_twin_mappings(map_list, b_s["x"].shape[2]).to(device)
-
-                # Shared flow timestep tau across S and mutated twin S'
-                x_tau_s, v_tgt_s, tau = make_rectified_flow_step(b_s["x"], b_s["joint_mask"], logit_normal=True)
-                x_tau_t, v_tgt_t, _ = make_rectified_flow_step(b_t["x"], b_t["joint_mask"], tau=tau)
-
-                with torch.amp.autocast(
-                    device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")
-                ):
-                    v_pred_s, clat_s = model(
-                        x_tau=x_tau_s, c=b_s["c"], tau=tau,
-                        d_geo=b_s["dist_geo"], d_euc=b_s["dist_euc"], rel_type=b_s["rel_type"],
-                        chain_ids=b_s["chain_ids"], joint_mask=b_s["joint_mask"],
-                        rig_morphology_id=b_s["rig_morphology_id"], rig_build_id=b_s["rig_build_id"],
-                        anim_tags=b_s["anim_tags"], joint_role_ids=b_s["joint_role_ids"],
-                        target_root_vel=b_s["target_root_vel"], mask_root_vel=b_s["mask_root_vel"],
-                        return_chain_latents=True,
-                    )
-                    v_pred_t, clat_t = model(
-                        x_tau=x_tau_t, c=b_t["c"], tau=tau,
-                        d_geo=b_t["dist_geo"], d_euc=b_t["dist_euc"], rel_type=b_t["rel_type"],
-                        chain_ids=b_t["chain_ids"], joint_mask=b_t["joint_mask"],
-                        rig_morphology_id=b_t["rig_morphology_id"], rig_build_id=b_t["rig_build_id"],
-                        anim_tags=b_t["anim_tags"], joint_role_ids=b_t["joint_role_ids"],
-                        target_root_vel=b_t["target_root_vel"], mask_root_vel=b_t["mask_root_vel"],
-                        return_chain_latents=True,
-                    )
-                    loss_s, met_s, aux_s = loss_fn(
-                        v_pred_s, v_tgt_s, x_tau_s, b_s["x"], tau,
-                        b_s["p_root_gt"], b_s["parents"], b_s["offsets_canon"], b_s["joint_mask"],
-                        c=b_s["c"],
-                        return_aux=True,
-                    )
-                    loss_t, _met_t, aux_t = loss_fn(
-                        v_pred_t, v_tgt_t, x_tau_t, b_t["x"], tau,
-                        b_t["p_root_gt"], b_t["parents"], b_t["offsets_canon"], b_t["joint_mask"],
-                        c=b_t["c"],
-                        return_aux=True,
-                    )
-                    loss_twin, met_twin = paired_twin_consistency_loss(
-                        x1_hat_s=aux_s["x1_hat"],
-                        x1_hat_twin=aux_t["x1_hat"],
-                        p_fk_s=aux_s["p_fk_hat"],
-                        p_fk_twin=aux_t["p_fk_hat"],
-                        chain_latents_s=clat_s,
-                        chain_latents_twin=clat_t,
-                        chain_ids_s=b_s["chain_ids"],
-                        chain_ids_twin=b_t["chain_ids"],
-                        shared_orig_to_twin=shared_map,
-                        joint_mask_s=b_s["joint_mask"],
-                        tau=tau,
-                        w_chain=loss_cfg.w_twin_chain,
-                        w_traj=loss_cfg.w_twin_traj,
-                    )
-                    loss = 0.5 * (loss_s + loss_t) + loss_twin
-                    metrics = {**met_s, **met_twin}
+                # Cap twin consistency sub-batch to <= B // 2 so paired (S, S') never exceeds normal VRAM.
+                # On heavy batches (T >= 48 or J > 64), split into 2 micro-chunks with internal grad accum.
+                twin_idxs = list(clip_idxs[: max(1, len(clip_idxs) // 2)])
+                n_chunks = 2 if (is_heavy and len(twin_idxs) >= 2) else 1
+                chunks = _split_chunks(twin_idxs, n_chunks)
+                total_n = float(len(twin_idxs))
+                micro_met: dict[str, float] = {}
+                for ch in chunks:
+                    w_ch = len(ch) / total_n
+                    cm = _backward_twin_chunk(ch, target_T, loss_scale=w_ch / float(grad_accum))
+                    for k, v in cm.items():
+                        micro_met[k] = micro_met.get(k, 0.0) + v * w_ch
             else:
-                samples = [
-                    build_clip_sample(
-                        train_clips[idx], target_T=target_T, cfg=aug_cfg, rng=rng,
-                        deterministic=False, apply_tag_dropout=True,
-                    )
-                    for idx in clip_idxs
-                ]
-                batch = {k: v.to(device, non_blocking=True) for k, v in collate_rig_batch(samples).items()}
-                x_tau, v_tgt, tau = make_rectified_flow_step(batch["x"], batch["joint_mask"], logit_normal=True)
+                # On heavy standard batches (T >= 48 and J > 64), split B // 2 + B // 2 to keep VRAM flat.
+                n_chunks = 2 if (target_T >= 48 and max_j_in_batch > 64 and len(clip_idxs) >= 4) else 1
+                chunks = _split_chunks(clip_idxs, n_chunks)
+                total_n = float(len(clip_idxs))
+                micro_met = {}
+                for ch in chunks:
+                    w_ch = len(ch) / total_n
+                    cm = _backward_std_chunk(ch, target_T, loss_scale=w_ch / float(grad_accum))
+                    for k, v in cm.items():
+                        micro_met[k] = micro_met.get(k, 0.0) + v * w_ch
 
-                with torch.amp.autocast(
-                    device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")
-                ):
-                    v_pred = model(
-                        x_tau=x_tau, c=batch["c"], tau=tau,
-                        d_geo=batch["dist_geo"], d_euc=batch["dist_euc"], rel_type=batch["rel_type"],
-                        chain_ids=batch["chain_ids"], joint_mask=batch["joint_mask"],
-                        rig_morphology_id=batch["rig_morphology_id"], rig_build_id=batch["rig_build_id"],
-                        anim_tags=batch["anim_tags"], joint_role_ids=batch["joint_role_ids"],
-                        target_root_vel=batch["target_root_vel"], mask_root_vel=batch["mask_root_vel"],
-                    )
-                    loss, metrics = loss_fn(
-                        v_pred, v_tgt, x_tau, batch["x"], tau,
-                        batch["p_root_gt"], batch["parents"], batch["offsets_canon"], batch["joint_mask"],
-                        c=batch["c"],
-                    )
+            for k, v in micro_met.items():
+                accum_metrics_sum[k] = accum_metrics_sum.get(k, 0.0) + v
+                accum_metrics_cnt[k] = accum_metrics_cnt.get(k, 0) + 1
+            accum_used_twin = accum_used_twin or use_twin
+            accum_last_T = target_T
+            accum_count += 1
 
-            assert torch.isfinite(loss), f"Non-finite loss at step {step + 1}"
-            loss.backward()
+            if accum_count < grad_accum:
+                continue
+
             grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0).item())
             optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
             scheduler.step()
             raw_model = getattr(model, "_orig_mod", model)
-            ema.update(raw_model, step)
+            ema.update(raw_model, step + 1)
 
             step += 1
+            avg_met = {k: accum_metrics_sum[k] / accum_metrics_cnt[k] for k in accum_metrics_sum}
             last_metrics = {
                 "step": float(step),
                 "lr": float(scheduler.get_last_lr()[0]),
-                "T": float(target_T),
-                "twin": float(use_twin),
+                "T": float(accum_last_T),
+                "twin": float(accum_used_twin),
                 "grad_norm": grad_norm,
-                **{k: float(v.item()) for k, v in metrics.items()},
+                **avg_met,
             }
+            use_twin_log = accum_used_twin
+            target_T_log = accum_last_T
+            accum_count = 0
+            accum_metrics_sum = {}
+            accum_metrics_cnt = {}
+            accum_used_twin = False
+
             monitor.observe(step, last_metrics)
 
             if step == 1 or step % args.log_every == 0 or step == args.steps:
-                twin_str = f" twin={last_metrics.get('loss_twin_total', 0.0):.4f}" if use_twin else ""
+                twin_str = f" twin={last_metrics.get('loss_twin_total', 0.0):.4f}" if use_twin_log else ""
                 print(
-                    f"[step {step:6d}/{args.steps}] T={target_T:2d} lr={last_metrics['lr']:.2e} "
+                    f"[step {step:6d}/{args.steps}] T={target_T_log:2d} lr={last_metrics['lr']:.2e} "
                     f"loss={last_metrics['loss_total']:.4f} fk={last_metrics['loss_fk_pos']:.4f} "
                     f"mpjpe={last_metrics['fk_mpjpe_norm']*2400:.1f}mm{twin_str} gn={grad_norm:.2f}"
                 )
@@ -1239,6 +1310,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--config", choices=("pilot_l4", "full_a100"), default="pilot_l4")
     p.add_argument("--steps", type=int, default=100_000)
     p.add_argument("--batch-size", type=int, default=16)
+    p.add_argument("--grad-accum", type=int, default=1, help="Gradient accumulation micro-batches per optimizer step.")
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--weight-decay", type=float, default=1e-2)
     p.add_argument("--warmup-steps", type=int, default=1000)
@@ -1255,6 +1327,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--save-interval-min", type=float, default=20.0, help="Checkpoint interval in minutes (default 20).")
     p.add_argument("--resume", type=str, default="auto", help="'auto', 'none', or explicit checkpoint path.")
     p.add_argument("--compile", action="store_true", help="Enable torch.compile on CUDA.")
+    p.add_argument(
+        "--grad-checkpoint", action="store_true",
+        help="Enable activation checkpointing on Transformer blocks (enabled by default for pilot_l4).",
+    )
+    p.add_argument(
+        "--no-grad-checkpoint", action="store_true",
+        help="Disable activation checkpointing even for pilot_l4.",
+    )
     p.add_argument("--no-aug", action="store_true", help="Disable online topology augmentations.")
     p.add_argument("--no-wandb", action="store_true", help="Disable W&B logging.")
     p.add_argument(

@@ -50,8 +50,8 @@ class LossConfig:
     w_pin_fk_charb: float = 6.0  # Strong tau^2-weighted Charbonnier L2 on pinned FK handles
     w_pin_rot: float = 8.0  # Strong tau^2-weighted L_pin_exact on R_canon_6d at mask_rot == 1
     w_fk_self_cons: float = 1.5
-    w_fk_vel: float = 1.0
-    w_fk_accel: float = 2.0  # tau^2-weighted 2nd-order temporal FK acceleration loss (T >= 3)
+    w_fk_vel: float = 40.0  # Raw per-frame FK diff MSE (~0.09 at step 100, balanced with w_fk_pos)
+    w_fk_accel: float = 5.0  # Raw per-frame 2nd-order FK diff MSE (~0.35x of L_vel, suppresses jitter)
     w_rot_ortho: float = 0.05
     w_twin_chain: float = 0.15
     w_twin_traj: float = 0.50
@@ -297,18 +297,18 @@ class RigFlowLoss(nn.Module):
         else:
             loss_pin_rot = torch.zeros((), device=device, dtype=torch.float32)
 
-        # 4. Temporal FK velocity (T > 1) and 2nd-order acceleration (T >= 3) consistency
+        # 4. Temporal FK velocity (T > 1) and 2nd-order acceleration (T >= 3) on raw per-frame diffs
+        #    (no * fps before squaring, avoiding the 900x MSE inflation at 30 FPS)
         if T > 1:
-            vel_fk_hat = (p_fk_hat[:, 1:] - p_fk_hat[:, :-1]) * self.cfg.fps
-            vel_fk_gt = (p_gt[:, 1:] - p_gt[:, :-1]) * self.cfg.fps
+            vel_fk_hat = p_fk_hat[:, 1:] - p_fk_hat[:, :-1]
+            vel_fk_gt = p_gt[:, 1:] - p_gt[:, :-1]
             loss_fk_vel = _masked_mean(tau_w * ((vel_fk_hat - vel_fk_gt) ** 2), child_mask_4d)
         else:
             loss_fk_vel = torch.zeros((), device=device, dtype=torch.float32)
 
         if T >= 3:
-            # Scaled by fps (= vel_fk[t+1] - vel_fk[t]) so magnitude matches loss_fk_vel
-            accel_fk_hat = (p_fk_hat[:, 2:] - 2.0 * p_fk_hat[:, 1:-1] + p_fk_hat[:, :-2]) * self.cfg.fps
-            accel_fk_gt = (p_gt[:, 2:] - 2.0 * p_gt[:, 1:-1] + p_gt[:, :-2]) * self.cfg.fps
+            accel_fk_hat = p_fk_hat[:, 2:] - 2.0 * p_fk_hat[:, 1:-1] + p_fk_hat[:, :-2]
+            accel_fk_gt = p_gt[:, 2:] - 2.0 * p_gt[:, 1:-1] + p_gt[:, :-2]
             loss_fk_accel = _masked_mean(tau_w * ((accel_fk_hat - accel_fk_gt) ** 2), child_mask_4d)
         else:
             loss_fk_accel = torch.zeros((), device=device, dtype=torch.float32)

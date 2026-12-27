@@ -31,6 +31,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
+from torch.utils.checkpoint import checkpoint as _torch_checkpoint
 
 from .rig_io import NUM_JOINT_RELATIONS
 from .tags import NUM_ANIM_TAGS, NUM_BUILDS, NUM_JOINT_ROLES, NUM_MORPHOLOGIES
@@ -471,6 +472,11 @@ class RigFlowTransformer(nn.Module):
         nn.init.zeros_(self.final_adaLN[1].bias)
         nn.init.zeros_(self.out_proj.weight)
         nn.init.zeros_(self.out_proj.bias)
+        self.grad_checkpoint: bool = False
+
+    def set_grad_checkpointing(self, enabled: bool = True) -> None:
+        """Enable or disable activation checkpointing across Transformer blocks."""
+        self.grad_checkpoint = bool(enabled)
 
     def num_parameters(self, trainable_only: bool = True) -> int:
         return sum(p.numel() for p in self.parameters() if (p.requires_grad or not trainable_only))
@@ -597,8 +603,54 @@ class RigFlowTransformer(nn.Module):
         h = self.in_proj(torch.cat([x_tau, c.to(dtype=x_tau.dtype), role_exp], dim=-1))
 
         chain_latents_list: list[Tensor] = []
+        use_ckpt = self.grad_checkpoint and self.training and torch.is_grad_enabled()
+        pool_w, bcast_m, c_bias = static_ctx.chain_tensors
         for blk in self.blocks:
-            h, c_lat = blk(h, cond, static_ctx.spatial_bias, static_ctx.chain_tensors)
+            if use_ckpt:
+                if blk.chain_sidepath is not None:
+                    def _run_chain(
+                        _h: Tensor,
+                        _cond: Tensor,
+                        _sb: Tensor,
+                        _pw: Tensor,
+                        _bm: Tensor,
+                        _cb: Tensor,
+                        _blk: RigFlowBlock = blk,
+                    ) -> tuple[Tensor, Tensor]:
+                        out_h, out_c = _blk(_h, _cond, _sb, (_pw, _bm, _cb))
+                        assert out_c is not None
+                        return out_h, out_c
+
+                    h, c_lat = _torch_checkpoint(
+                        _run_chain,
+                        h,
+                        cond,
+                        static_ctx.spatial_bias,
+                        pool_w,
+                        bcast_m,
+                        c_bias,
+                        use_reentrant=False,
+                    )
+                else:
+                    def _run_plain(
+                        _h: Tensor,
+                        _cond: Tensor,
+                        _sb: Tensor,
+                        _blk: RigFlowBlock = blk,
+                    ) -> Tensor:
+                        out_h, _ = _blk(_h, _cond, _sb, None)
+                        return out_h
+
+                    h = _torch_checkpoint(
+                        _run_plain,
+                        h,
+                        cond,
+                        static_ctx.spatial_bias,
+                        use_reentrant=False,
+                    )
+                    c_lat = None
+            else:
+                h, c_lat = blk(h, cond, static_ctx.spatial_bias, static_ctx.chain_tensors)
             if return_chain_latents and c_lat is not None:
                 chain_latents_list.append(c_lat)
 
