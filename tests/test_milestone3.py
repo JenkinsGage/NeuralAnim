@@ -1,0 +1,273 @@
+"""Milestone 3 verification tests: DLS IK (<1mm), AutoPoser, seamless loops, and local train.py + --resume auto."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import torch
+
+from src.fk import forward_kinematics_rotmat, rotmat_to_rot6d
+from src.infer import AutoPoserEngine, InBetweenerEngine, damped_least_squares_ik
+from src.model import ModelConfig, RigFlowTransformer
+from src.rig_io import build_rig_topology, canonical_6d_to_local_rot
+from src.train import parse_args, train
+from tests.test_fk_roundtrip import make_humanoid_rig
+
+SHARDS_DIR = Path("data/shards_sample")
+
+
+def test_dls_ik_pin_clamping_under_1mm_and_exact_bone_lengths() -> None:
+    """4-iteration analytical SO(3) DLS IK snaps reachable pins to <1.0 mm with exact bone-length invariance."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    rig = make_humanoid_rig(seed=101)
+    topo = build_rig_topology(
+        rig.rest_pos_m.to(device), rig.parents, rest_rot_world=rig.rest_rot_dcc.to(device)
+    )
+    J = topo.num_joints
+
+    # Start from a realistic non-singular bent pose (~25 cm away from target pins)
+    from src.infer import _so3_exp
+
+    L_rest = canonical_6d_to_local_rot(
+        rotmat_to_rot6d(topo.R_canon_rest), topo.parents, Q_dcc=None, return_6d=False
+    )
+    dw_init = (torch.randn((J, 3), generator=torch.Generator().manual_seed(88)) * 0.25).to(device)
+    dw_init[0] = 0.0
+    L_init = torch.matmul(L_rest, _so3_exp(dw_init))
+
+    dw_drag = (torch.randn((J, 3), generator=torch.Generator().manual_seed(77)) * 0.06).to(device)
+    dw_drag[0] = 0.0
+    L_target = torch.matmul(L_init, _so3_exp(dw_drag))
+    p_target = forward_kinematics_rotmat(L_target, topo.offsets_canon, topo.fk_levels)
+
+    # Pin left hand, right hand, left toe, right toe, head_tip
+    pin_names = ["l_hand_tip", "r_hand_tip", "l_toe", "r_toe", "head_tip"]
+    pin_idxs = [rig.joint_names.index(n) for n in pin_names]
+    pin_mask = torch.zeros((J,), dtype=torch.bool, device=device)
+    pin_mask[pin_idxs] = True
+
+    L_solved, p_solved = damped_least_squares_ik(
+        local_rotmats=L_init,
+        offsets_canon=topo.offsets_canon,
+        parents=topo.parents,
+        target_positions=p_target,
+        pin_mask=pin_mask,
+        num_iters=4,
+        damping=1e-3,
+        lock_root_rot=True,
+    )
+
+    # Pin error in metric mm (< 1.0 mm required)
+    pin_err_mm = (
+        torch.linalg.vector_norm(p_solved[pin_idxs] - p_target[pin_idxs], dim=-1).max().item()
+        * topo.d_topo
+        * 1000.0
+    )
+    assert pin_err_mm < 1.0, f"DLS IK pin error {pin_err_mm:.4f} mm >= 1.0 mm"
+
+    # Exact bone-length invariance across entire skeleton
+    nr = topo.parents >= 0
+    bl_solved = torch.linalg.vector_norm(p_solved[nr] - p_solved[topo.parents[nr]], dim=-1)
+    bl_err_mm = (bl_solved - topo.bone_lengths[nr]).abs().max().item() * topo.d_topo * 1000.0
+    assert bl_err_mm < 0.05, f"DLS IK bone-length drift {bl_err_mm:.4f} mm"
+
+
+def test_autoposer_engine_realtime_and_warm_start() -> None:
+    """Verify AutoPoserEngine CUDA Graph BF16 cold & warm-start dragging + DLS IK pin snapping."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    rig = make_humanoid_rig(seed=101)
+    topo = build_rig_topology(rig.rest_pos_m, rig.parents, rest_rot_world=rig.rest_rot_dcc)
+    model = RigFlowTransformer(ModelConfig.from_preset("pilot_l4"))
+
+    engine = AutoPoserEngine(model=model, topo=topo, device=device, use_cuda_graph=(device.type == "cuda"))
+
+    pin_idxs = [rig.joint_names.index("l_hand_tip"), rig.joint_names.index("r_hand_tip")]
+    pin_mask = torch.zeros((topo.num_joints,), dtype=torch.float32)
+    pin_mask[pin_idxs] = 1.0
+    pin_pos = topo.rest_pos.clone()
+
+    out_cold = engine.pose(pin_pos, pin_mask, warm_start=False, cold_steps=4, apply_ik=True, ik_iters=4, seed=1)
+    assert out_cold["p_root"].shape == (topo.num_joints, 3)
+    assert out_cold["L_dcc_rotmat"].shape == (topo.num_joints, 3, 3)
+    assert torch.isfinite(out_cold["p_root"]).all()
+
+    # Warm-started drag frame
+    out_warm = engine.pose(pin_pos, pin_mask, warm_start=True, warm_steps=2, apply_ik=True, ik_iters=4, seed=2)
+    assert torch.isfinite(out_warm["p_root"]).all()
+    if device.type == "cuda":
+        assert out_warm["latency_ms"] < 33.0, f"Warm Auto-Poser exceeded 33ms budget: {out_warm['latency_ms']:.2f}ms"
+
+
+def test_inbetweener_seamless_loop_boundary_continuity() -> None:
+    """Verify _so3_log/_so3_exp exactness, exclusive phase-0 periodic loop, root-Y closure, and wrap continuity."""
+    from src.infer import _so3_exp, _so3_log
+
+    # 1. Verify SO(3) log/exp roundtrip including small angles and near-pi angles
+    axes = torch.randn(32, 3, generator=torch.Generator().manual_seed(5))
+    axes = axes / axes.norm(dim=-1, keepdim=True)
+    angles = torch.cat([torch.tensor([0.0, 1e-5, 0.5, 2.0, 3.141]), torch.rand(27) * 3.1])
+    R_in = _so3_exp(axes * angles.unsqueeze(-1))
+    R_rec = _so3_exp(_so3_log(R_in))
+    assert (R_rec - R_in).abs().max().item() < 1e-4
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    rig = make_humanoid_rig(seed=101)
+    topo = build_rig_topology(rig.rest_pos_m, rig.parents, rest_rot_world=rig.rest_rot_dcc)
+    model = RigFlowTransformer(ModelConfig.from_preset("pilot_l4"))
+    engine = InBetweenerEngine(model=model, topo=topo, device=device)
+
+    T_cycle = 16
+    kf_pos = topo.rest_pos.unsqueeze(0).clone()
+    kf_pos[:, 0] = 0.0  # Joint 0 Delta_p_world = 0
+    kf_rot = rotmat_to_rot6d(topo.R_canon_rest).unsqueeze(0).clone()
+
+    # Forward-moving seamless loop
+    loop_fwd = engine.generate_seamless_loop(
+        cycle_frames=T_cycle,
+        cycle_keyframe_indices=[0],
+        cycle_keyframe_pos=kf_pos,
+        cycle_keyframe_rot_6d=kf_rot,
+        in_place=False,
+        target_root_vel=torch.tensor([0.0, 0.0, 0.4]),
+        num_steps=8,
+        cfg_scale=1.2,
+        apply_contact_ik=False,
+        seed=42,
+    )
+    assert loop_fwd["p_root"].shape == (T_cycle, topo.num_joints, 3)
+    assert torch.isfinite(loop_fwd["p_root"]).all()
+
+    # Root Y vertical drift over the full cycle must be strictly zero (no ground-height dip)
+    net_y = loop_fwd["root_delta"][:, 1].sum().abs().item()
+    assert net_y < 1e-5, f"Loop retained vertical root Y drift: {net_y}"
+
+    # Check wrap boundary continuity: jump from frame T-1 -> 0 bounded by interior step size
+    p = loop_fwd["p_root"]
+    internal_steps = torch.linalg.vector_norm(p[1:] - p[:-1], dim=-1).mean().item()
+    wrap_step = torch.linalg.vector_norm(p[0] - p[-1], dim=-1).mean().item()
+    assert wrap_step <= max(internal_steps * 2.5, 0.05), (
+        f"Loop boundary discontinuity: wrap_step={wrap_step:.4f} vs internal={internal_steps:.4f}"
+    )
+
+    # Check exact bone-length preservation across the seamless loop
+    nr = topo.parents >= 0
+    bl = torch.linalg.vector_norm(
+        p[:, nr] - p[:, topo.parents.to(p.device)[nr]], dim=-1
+    )
+    assert (bl - topo.bone_lengths.to(p.device)[nr]).abs().max().item() < 1e-4
+
+    # In-place loop strips horizontal (X, Z) AND vertical (Y) net drift cleanly
+    loop_ip = engine.generate_seamless_loop(
+        cycle_frames=T_cycle,
+        cycle_keyframe_indices=[0],
+        cycle_keyframe_pos=kf_pos,
+        cycle_keyframe_rot_6d=kf_rot,
+        in_place=True,
+        num_steps=8,
+        apply_contact_ik=False,
+        seed=42,
+    )
+    net_xyz = loop_ip["root_delta"].sum(dim=0).abs().max().item()
+    assert net_xyz < 1e-5, f"in_place loop retained net root drift {net_xyz}"
+
+    # Verify C^2 full-cycle SO(3) + root-Y closure eliminates a deliberate boundary mismatch
+    # cleanly across the full cycle without any sharp snap at the wrap frame L-1 -> 0.
+    L_syn = 24
+    T_buf_syn = 2 * L_syn + 1
+    J_syn = topo.num_joints
+    t_arr = torch.arange(T_buf_syn, dtype=torch.float32, device=device)
+    phase = 2.0 * torch.pi * t_arr / float(L_syn)
+    # Periodic base oscillation + deliberate linear drift across the 2x cycle
+    ang = (0.35 * torch.sin(phase) + 0.08 * (t_arr / float(L_syn))).view(T_buf_syn, 1, 1)
+    axis = torch.zeros((1, J_syn, 3), device=device)
+    axis[..., 2] = 1.0
+    axis[:, 0, :] = 0.0
+    L_syn_rot = _so3_exp(ang * axis)
+    rd_syn = torch.zeros((T_buf_syn, 3), device=device)
+    rd_syn[:, 1] = 0.006 * torch.cos(phase) + 0.002  # periodic bounce + constant vertical drift
+    rd_syn[:, 2] = 0.015  # forward jog velocity
+
+    orig_inbetween = engine.inbetween
+
+    def _mock_smooth_inbetween(**kwargs):
+        return {
+            "L_canon_rotmat": L_syn_rot,
+            "root_delta": rd_syn,
+            "contact": torch.zeros((T_buf_syn, J_syn, 1), device=device),
+        }
+
+    engine.inbetween = _mock_smooth_inbetween  # type: ignore[method-assign]
+    try:
+        closed = engine.generate_seamless_loop(
+            cycle_frames=L_syn,
+            cycle_keyframe_indices=[0],
+            cycle_keyframe_pos=kf_pos,
+            cycle_keyframe_rot_6d=kf_rot,
+            in_place=True,
+            apply_contact_ik=False,
+            seed=42,
+        )
+    finally:
+        engine.inbetween = orig_inbetween  # type: ignore[method-assign]
+
+    p_c = closed["p_root"].clone()
+    p_c[..., 1] = p_c[..., 1] + closed["root_pos"][:, 1:2]
+    v_c = torch.cat([p_c[1:, 1:] - p_c[:-1, 1:], p_c[0:1, 1:] - p_c[-1:, 1:]], dim=0)
+    int_acc = (v_c[1:-1] - v_c[:-2]).norm(dim=-1).max().item()
+    wrap_acc = torch.maximum((v_c[0] - v_c[-1]).norm(dim=-1), (v_c[-1] - v_c[-2]).norm(dim=-1)).max().item()
+    assert wrap_acc <= int_acc * 1.15 + 1e-4, f"C^2 closure created wrap hitch: {wrap_acc:.5f} vs interior {int_acc:.5f}"
+    assert closed["root_delta"][:, 1].sum().abs().item() < 1e-5
+
+
+@pytest.mark.skipif(not SHARDS_DIR.exists(), reason="data/shards_sample not present")
+def test_local_train_20_steps_resume_auto_and_zero_shot_val(tmp_path: Path) -> None:
+    """Run src/train.py locally for 12 steps + --resume auto to step 20 with held-out skeleton val."""
+    out_dir = tmp_path / "run_pilot"
+
+    args1 = parse_args(
+        [
+            "--data", str(SHARDS_DIR),
+            "--out", str(out_dir),
+            "--config", "pilot_l4",
+            "--steps", "12",
+            "--batch-size", "4",
+            "--temporal-min-T", "8",
+            "--temporal-max-T", "16",
+            "--val-every", "12",
+            "--val-heun-steps", "8",
+            "--log-every", "6",
+            "--twin-prob", "0.5",
+            "--no-wandb",
+            "--resume", "none",
+        ]
+    )
+    sum1 = train(args1)
+    assert sum1["step"] == 12
+    assert (out_dir / "latest.pt").exists()
+    assert (out_dir / "best_val.pt").exists()
+    for key in ("inbetween_fk_mpjpe", "autopose_pinned_err", "autopose_fk_mpjpe", "bone_len_drift", "contact_acc"):
+        assert key in sum1["val"], f"Missing validation metric {key}"
+    assert sum1["val"]["bone_len_drift"] < 1e-4
+
+    # Resume automatically from latest.pt to step 20
+    args2 = parse_args(
+        [
+            "--data", str(SHARDS_DIR),
+            "--out", str(out_dir),
+            "--config", "pilot_l4",
+            "--steps", "20",
+            "--batch-size", "4",
+            "--temporal-min-T", "8",
+            "--temporal-max-T", "16",
+            "--val-every", "20",
+            "--val-heun-steps", "8",
+            "--log-every", "4",
+            "--twin-prob", "0.5",
+            "--no-wandb",
+            "--resume", "auto",
+        ]
+    )
+    sum2 = train(args2)
+    assert sum2["step"] == 20
+    assert torch.isfinite(torch.tensor(sum2["train"]["loss_total"]))

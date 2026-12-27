@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.pt
+*.tar
+data/
+checkpoints/
+outputs/
+wandb/
+*.onnx
+*.onnx.data
+onnxruntime_profile_*.json
+
+
