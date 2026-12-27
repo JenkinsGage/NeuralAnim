@@ -489,7 +489,14 @@ class RigFlowTransformer(nn.Module):
     ) -> tuple[Tensor, Tensor, Tensor]:
         B, J = chain_ids.shape
         device = chain_ids.device
-        c_max = max_chains if max_chains is not None else int(chain_ids.max().clamp(min=0).item()) + 1
+        if max_chains is not None:
+            c_max = max_chains
+        elif torch.compiler.is_compiling():
+            # Avoid data-dependent Tensor.item() graph break under torch.compile:
+            # a J-joint tree has at most J chains.
+            c_max = J
+        else:
+            c_max = int(chain_ids.max().clamp(min=0).item()) + 1
         c_range = torch.arange(c_max, device=device, dtype=chain_ids.dtype)
 
         mem = chain_ids.unsqueeze(1) == c_range.view(1, c_max, 1)
@@ -564,7 +571,7 @@ class RigFlowTransformer(nn.Module):
 
         if static_ctx is None:
             static_ctx = self.precompute_static_context(
-                rest_feat=c[:, 0, :, COND_REST_SLICE],
+                rest_feat=c[:, 0, :, COND_REST_SLICE].contiguous(),
                 d_geo=d_geo,
                 d_euc=d_euc,
                 rel_type=rel_type,
@@ -699,7 +706,7 @@ class RigFlowTransformer(nn.Module):
 
         if static_ctx is None:
             static_ctx = self.precompute_static_context(
-                rest_feat=c[:, 0, :, COND_REST_SLICE],
+                rest_feat=c[:, 0, :, COND_REST_SLICE].contiguous(),
                 d_geo=d_geo,
                 d_euc=d_euc,
                 rel_type=rel_type,
@@ -790,7 +797,7 @@ class RigFlowTransformer(nn.Module):
 
         if static_ctx is None:
             static_ctx = self.precompute_static_context(
-                rest_feat=c[:, 0, :, COND_REST_SLICE],
+                rest_feat=c[:, 0, :, COND_REST_SLICE].contiguous(),
                 d_geo=d_geo,
                 d_euc=d_euc,
                 rel_type=rel_type,

@@ -11,8 +11,10 @@ Implements Milestone 1 geometry & kinematics primitives per AGENTS.md:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Sequence
 
+import numpy as np
 import torch
 from torch import Tensor
 
@@ -136,33 +138,50 @@ def compute_geodesic_distances(
     """
     if rest_pos.ndim != 2 or rest_pos.shape[-1] != 3:
         raise ValueError(f"Expected rest_pos (J, 3), got {tuple(rest_pos.shape)}")
-    p_tensor, _ = validate_tree(parents)
+    p_tensor, root_idx = validate_tree(parents)
     J = rest_pos.shape[0]
     if p_tensor.shape[0] != J:
         raise ValueError(f"Joint count mismatch: rest_pos has {J}, parents has {p_tensor.shape[0]}")
 
-    pos64 = rest_pos.detach().to(dtype=torch.float64, device="cpu")
+    pos_np = rest_pos.detach().to(dtype=torch.float64, device="cpu").numpy()
     p_list = p_tensor.detach().cpu().tolist()
 
-    adj: list[list[tuple[int, float]]] = [[] for _ in range(J)]
+    children: list[list[int]] = [[] for _ in range(J)]
     for j, p in enumerate(p_list):
         if p >= 0:
-            length = float(torch.linalg.vector_norm(pos64[j] - pos64[p]).item())
-            adj[p].append((j, length))
-            adj[j].append((p, length))
+            children[p].append(j)
 
-    dist = torch.zeros((J, J), dtype=torch.float64)
-    for src in range(J):
-        # Tree BFS/DFS from src visits each node once in O(J)
-        stack: list[tuple[int, int, float]] = [(src, -1, 0.0)]
-        while stack:
-            u, prev, acc = stack.pop()
-            dist[src, u] = acc
-            for v, w in adj[u]:
-                if v != prev:
-                    stack.append((v, u, acc + w))
+    p_clamped = np.array([p if p >= 0 else 0 for p in p_list], dtype=np.int64)
+    edge_lens = np.linalg.norm(pos_np - pos_np[p_clamped], axis=-1)
+    edge_lens[root_idx] = 0.0
 
-    d_topo = float(dist.max().item()) if J > 1 else 0.0
+    # Topological BFS DP: when visiting u after parent p, every previously visited node v
+    # reaches u through p, so dist[u, v] = dist[v, u] = dist[p, v] + edge_lens[u].
+    dist_np = np.zeros((J, J), dtype=np.float64)
+    order: list[int] = [root_idx]
+    head = 0
+    while head < len(order):
+        u = order[head]
+        head += 1
+        for ch in children[u]:
+            order.append(ch)
+
+    visited = np.empty(J, dtype=np.int64)
+    visited[0] = root_idx
+    n_vis = 1
+    for idx in range(1, J):
+        u = order[idx]
+        p = p_list[u]
+        w = edge_lens[u]
+        vis = visited[:n_vis]
+        d_row = dist_np[p, vis] + w
+        dist_np[u, vis] = d_row
+        dist_np[vis, u] = d_row
+        visited[n_vis] = u
+        n_vis += 1
+
+    d_topo = float(dist_np.max()) if J > 1 else 0.0
+    dist = torch.from_numpy(dist_np)
     return dist.to(dtype=rest_pos.dtype, device=rest_pos.device), d_topo
 
 
@@ -376,37 +395,44 @@ def build_canonical_bone_frames(
         if p >= 0:
             children[p].append(j)
 
-    pos64 = rest_pos.detach().to(dtype=torch.float64, device="cpu")
-    y_axes = torch.zeros((J, 3), dtype=torch.float64)
+    pos_np = rest_pos.detach().to(dtype=torch.float64, device="cpu").numpy()
+    y_axes = np.zeros((J, 3), dtype=np.float64)
     y_valid = [False] * J
 
-    # First pass in topological BFS order so parent fallback is always available
-    levels = compute_fk_levels(p_tensor, device="cpu")
-    bfs_order = [int(j) for lvl in levels.level_nodes for j in lvl.tolist()]
+    # Topological BFS order so parent fallback is always available
+    bfs_order: list[int] = [root_idx]
+    head = 0
+    while head < len(bfs_order):
+        u = bfs_order[head]
+        head += 1
+        for ch in children[u]:
+            bfs_order.append(ch)
 
-    world_y = torch.tensor([0.0, 1.0, 0.0], dtype=torch.float64)
-    world_z = torch.tensor([0.0, 0.0, 1.0], dtype=torch.float64)
+    world_y = np.array([0.0, 1.0, 0.0], dtype=np.float64)
 
     for j in bfs_order:
         ch = children[j]
         p = p_list[j]
-        vec: Tensor | None = None
+        vec: np.ndarray | None = None
+        norm_val = 0.0
 
         if len(ch) == 1:
-            cand = pos64[ch[0]] - pos64[j]
-            if float(torch.linalg.vector_norm(cand).item()) > eps:
-                vec = cand
+            cand = pos_np[ch[0]] - pos_np[j]
+            n = float(math.sqrt(cand[0] * cand[0] + cand[1] * cand[1] + cand[2] * cand[2]))
+            if n > eps:
+                vec, norm_val = cand, n
         elif len(ch) > 1:
-            mean_child = pos64[ch].mean(dim=0)
-            cand = mean_child - pos64[j]
-            if float(torch.linalg.vector_norm(cand).item()) > eps:
-                vec = cand
+            cand = pos_np[ch].mean(axis=0) - pos_np[j]
+            n = float(math.sqrt(cand[0] * cand[0] + cand[1] * cand[1] + cand[2] * cand[2]))
+            if n > eps:
+                vec, norm_val = cand, n
 
         # Leaf or degenerate outgoing vector -> use incoming bone direction
         if vec is None and p >= 0:
-            cand = pos64[j] - pos64[p]
-            if float(torch.linalg.vector_norm(cand).item()) > eps:
-                vec = cand
+            cand = pos_np[j] - pos_np[p]
+            n = float(math.sqrt(cand[0] * cand[0] + cand[1] * cand[1] + cand[2] * cand[2]))
+            if n > eps:
+                vec, norm_val = cand, n
 
         # Still degenerate -> inherit parent's +Y axis or world +Y
         if vec is None:
@@ -415,20 +441,19 @@ def build_canonical_bone_frames(
             else:
                 y_axes[j] = world_y
         else:
-            y_axes[j] = vec / torch.linalg.vector_norm(vec)
+            y_axes[j] = vec / norm_val
         y_valid[j] = True
 
-    R_canon_64 = torch.zeros((J, 3, 3), dtype=torch.float64)
-    for j in range(J):
-        y = y_axes[j]
-        ref = world_z if abs(float(torch.dot(y, world_z).item())) < 0.99 else world_y
-        x = torch.linalg.cross(y, ref, dim=-1)
-        x = x / torch.linalg.vector_norm(x).clamp(min=eps)
-        z = torch.linalg.cross(x, y, dim=-1)
-        z = z / torch.linalg.vector_norm(z).clamp(min=eps)
-        R_canon_64[j] = torch.stack([x, y, z], dim=-1)
+    # Vectorized secondary axis construction for all J joints at once
+    use_z = (np.abs(y_axes[:, 2]) < 0.99)[:, None]
+    ref = np.where(use_z, np.array([[0.0, 0.0, 1.0]]), np.array([[0.0, 1.0, 0.0]]))
+    x_axes = np.cross(y_axes, ref)
+    x_axes /= np.maximum(np.linalg.norm(x_axes, axis=-1, keepdims=True), eps)
+    z_axes = np.cross(x_axes, y_axes)
+    z_axes /= np.maximum(np.linalg.norm(z_axes, axis=-1, keepdims=True), eps)
+    R_canon_64 = np.stack([x_axes, y_axes, z_axes], axis=-1)  # (J, 3, 3)
 
-    R_canon_rest = R_canon_64.to(dtype=dtype, device=device)
+    R_canon_rest = torch.from_numpy(R_canon_64).to(dtype=dtype, device=device)
 
     if rest_rot_dcc is None:
         R_dcc_rest = torch.eye(3, dtype=dtype, device=device).unsqueeze(0).expand(J, 3, 3).clone()
@@ -654,38 +679,35 @@ def partition_kinematic_chains(
         for c in children[root_idx]:
             _trace_chain(c)
 
-    chain_ids = torch.full((J,), -1, dtype=torch.long)
-    chain_u = torch.zeros((J,), dtype=torch.float32)
+    chain_ids_np = np.full((J,), -1, dtype=np.int64)
+    chain_u_np = np.zeros((J,), dtype=np.float32)
 
-    pos64 = (
-        rest_pos.detach().to(dtype=torch.float64, device="cpu")
+    pos_np = (
+        rest_pos.detach().to(dtype=torch.float64, device="cpu").numpy()
         if rest_pos is not None
         else None
     )
 
     for cid, ch in enumerate(chains_py):
         k = len(ch)
-        for j in ch:
-            chain_ids[j] = cid
+        ch_arr = np.array(ch, dtype=np.int64)
+        chain_ids_np[ch_arr] = cid
         if k == 1:
-            chain_u[ch[0]] = 0.0
+            chain_u_np[ch[0]] = 0.0
             continue
 
-        if pos64 is not None:
-            arc = [0.0] * k
-            for i in range(1, k):
-                seg = float(torch.linalg.vector_norm(pos64[ch[i]] - pos64[ch[i - 1]]).item())
-                arc[i] = arc[i - 1] + seg
-            total = arc[-1]
+        if pos_np is not None:
+            segs = np.linalg.norm(pos_np[ch_arr[1:]] - pos_np[ch_arr[:-1]], axis=-1)
+            arc = np.empty(k, dtype=np.float64)
+            arc[0] = 0.0
+            np.cumsum(segs, out=arc[1:])
+            total = float(arc[-1])
             if total > eps:
-                for i, j in enumerate(ch):
-                    chain_u[j] = float(arc[i] / total)
+                chain_u_np[ch_arr] = (arc / total).astype(np.float32)
             else:
-                for i, j in enumerate(ch):
-                    chain_u[j] = float(i / (k - 1))
+                chain_u_np[ch_arr] = np.linspace(0.0, 1.0, k, dtype=np.float32)
         else:
-            for i, j in enumerate(ch):
-                chain_u[j] = float(i / (k - 1))
+            chain_u_np[ch_arr] = np.linspace(0.0, 1.0, k, dtype=np.float32)
 
     is_root = torch.zeros((J,), dtype=torch.float32)
     is_root[root_idx] = 1.0
@@ -694,8 +716,8 @@ def partition_kinematic_chains(
     device = rest_pos.device if rest_pos is not None else p_tensor.device
     return ChainPartition(
         chains=tuple(chains_py),
-        chain_ids=chain_ids.to(device=device),
-        chain_u=chain_u.to(device=device),
+        chain_ids=torch.from_numpy(chain_ids_np).to(device=device),
+        chain_u=torch.from_numpy(chain_u_np).to(device=device),
         is_root=is_root.to(device=device),
         is_leaf=is_leaf.to(device=device),
     )
@@ -728,33 +750,36 @@ def compute_joint_relations(parents: Sequence[int] | Tensor) -> Tensor:
     J = int(p_tensor.shape[0])
     p_list = p_tensor.detach().cpu().tolist()
 
-    rel = torch.full((J, J), REL_OTHER, dtype=torch.long)
+    rel_np = np.full((J, J), REL_OTHER, dtype=np.int64)
+    children: list[list[int]] = [[] for _ in range(J)]
     for i in range(J):
-        rel[i, i] = REL_SELF
-        # Walk ancestors of i
-        curr = p_list[i]
+        rel_np[i, i] = REL_SELF
+        pi = p_list[i]
+        if pi >= 0:
+            children[pi].append(i)
+        curr = pi
         step = 1
         while curr >= 0:
             if step == 1:
-                rel[i, curr] = REL_PARENT
-                rel[curr, i] = REL_CHILD
+                rel_np[i, curr] = REL_PARENT
+                rel_np[curr, i] = REL_CHILD
             else:
-                rel[i, curr] = REL_ANCESTOR
-                rel[curr, i] = REL_DESCENDANT
+                rel_np[i, curr] = REL_ANCESTOR
+                rel_np[curr, i] = REL_DESCENDANT
             curr = p_list[curr]
             step += 1
 
     # Siblings share the exact same non-negative parent
-    for i in range(J):
-        pi = p_list[i]
-        if pi < 0:
-            continue
-        for j in range(i + 1, J):
-            if p_list[j] == pi:
-                rel[i, j] = REL_SIBLING
-                rel[j, i] = REL_SIBLING
+    for ch in children:
+        if len(ch) > 1:
+            for a_i in range(len(ch)):
+                ia = ch[a_i]
+                for b_i in range(a_i + 1, len(ch)):
+                    ib = ch[b_i]
+                    rel_np[ia, ib] = REL_SIBLING
+                    rel_np[ib, ia] = REL_SIBLING
 
-    return rel.to(device=p_tensor.device)
+    return torch.from_numpy(rel_np).to(device=p_tensor.device)
 
 
 def build_rig_topology(

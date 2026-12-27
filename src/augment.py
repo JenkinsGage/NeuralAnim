@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
+import numpy as np
 import torch
 from torch import Tensor
 
@@ -545,23 +546,27 @@ def apply_bone_length_augmentation(
     """Randomly scale bone lengths, re-normalize by new D_topo, and recompute exact FK."""
     J = int(parents.shape[0])
     lo, hi = scale_range
-    bone_scales = torch.tensor(
-        [1.0 if int(parents[j]) < 0 else rng.uniform(lo, hi) for j in range(J)],
-        dtype=rest_pos.dtype,
-        device=rest_pos.device,
-    )
     p_list = parents.tolist()
-    new_rest = torch.zeros_like(rest_pos)
+    bone_scales_np = np.array(
+        [1.0 if p_list[j] < 0 else rng.uniform(lo, hi) for j in range(J)],
+        dtype=np.float32,
+    )
+    rest_np = rest_pos.detach().cpu().numpy()
+    new_rest_np = np.zeros_like(rest_np)
     children: list[list[int]] = [[] for _ in range(J)]
     for j, p in enumerate(p_list):
         if p >= 0:
             children[p].append(j)
     queue = [0]
-    while queue:
-        u = queue.pop(0)
+    head = 0
+    while head < len(queue):
+        u = queue[head]
+        head += 1
         for v in children[u]:
-            new_rest[v] = new_rest[u] + (rest_pos[v] - rest_pos[u]) * bone_scales[v]
+            new_rest_np[v] = new_rest_np[u] + (rest_np[v] - rest_np[u]) * bone_scales_np[v]
             queue.append(v)
+    new_rest = torch.from_numpy(new_rest_np).to(dtype=rest_pos.dtype, device=rest_pos.device)
+    bone_scales = torch.from_numpy(bone_scales_np).to(dtype=rest_pos.dtype, device=rest_pos.device)
 
     dist_geo_raw, d_topo_rel = compute_geodesic_distances(new_rest, parents)
     inv_d = 1.0 / max(d_topo_rel, 1e-8)
@@ -752,21 +757,18 @@ def apply_fake_rest_pose(
     new_rest_pos = forward_kinematics(L_fake_rest, state.offsets_canon.float(), state.parents)
     R_at_rest_frame = rot6d_to_rotmat(source_R_canon_6d_pool[f_idx].float())  # (J, 3, 3)
 
-    # Rebuild canonical rest frames for the fake rest pose (bone lengths & D_topo are invariant)
-    (
-        rest_n,
-        R_canon_rest_n,
-        offsets_n,
-        bl_n,
-        d_geo_n,
-        d_euc_n,
-        rel_n,
-        cids_n,
-        cu_n,
-        is_root_n,
-        is_leaf_n,
-        _,
-    ) = _recompute_topology_fields(state.parents, new_rest_pos, renormalize_d_topo=False)
+    # Fake rest-pose swap preserves parents, bone_lengths, dist_geo, rel_type, chain_ids,
+    # chain_u, is_root, and is_leaf identically; only canonical frames & dist_euc change!
+    R_canon_rest_n, _, offsets_n, _ = build_canonical_bone_frames(new_rest_pos, state.parents)
+    rest_n = new_rest_pos
+    bl_n = state.bone_lengths
+    d_geo_n = state.dist_geo
+    d_euc_n = torch.cdist(rest_n, rest_n, p=2)
+    rel_n = state.rel_type
+    cids_n = state.chain_ids
+    cu_n = state.chain_u
+    is_root_n = state.is_root
+    is_leaf_n = state.is_leaf
 
     # Transform animated orientations into the new rest-pose canonical basis
     R_old = rot6d_to_rotmat(state.R_canon_6d)  # (T, J, 3, 3)
@@ -990,50 +992,33 @@ def select_major_effector_pins(
     if J <= 1:
         return [0]
 
-    # Compute total geodesic arc length of each chain
+    # Vectorized chain arc-length & effector scoring (zero per-joint .item() loops)
     c_max = int(chain_ids.max().clamp(min=0).item()) + 1
     chain_len = torch.zeros((c_max,), dtype=torch.float32)
-    for j in range(1, J):
-        cid = int(chain_ids[j].item())
-        if cid >= 0:
-            chain_len[cid] += float(bone_lengths[j].item())
+    valid_c = chain_ids >= 0
+    valid_non_root = valid_c.clone()
+    valid_non_root[0] = False
+    if valid_non_root.any():
+        chain_len.scatter_add_(0, chain_ids[valid_non_root], bone_lengths[valid_non_root].float())
 
-    # Score every non-root joint:
-    # - Prefer distal ends of long chains (chain_u near 1.0, large chain_len, large d_geo from root)
-    # - Strongly down-weight clustered tiny bones (e.g. 5 fingers packed within 0.06 D_topo)
-    scores = torch.zeros((J,), dtype=torch.float32)
-    for j in range(1, J):
-        cid = int(chain_ids[j].item())
-        c_len = float(chain_len[cid].item()) if cid >= 0 else 0.0
-        d_root = float(dist_geo[0, j].item())
-        u_val = float(chain_u[j].item())
-        # Count closely packed neighbors (fingers/toes cluster tightly within 0.06 D_topo)
-        close_neighbors = int((dist_euc[j] < 0.06).sum().item())
-        cluster_penalty = 1.0 / (float(close_neighbors) ** 1.5)
-        # Prefer distal chain endpoints (wrists/hands/ankles/feet/head/tail/wing tips)
-        distal_bonus = 0.35 + 0.65 * (u_val ** 1.5)
-        # Penalize micro-chains (tiny fingers have c_len < 0.05; arms/legs/spine have c_len > 0.15)
-        chain_weight = (c_len + 0.02) ** 1.5
-        scores[j] = chain_weight * (0.25 + d_root) * distal_bonus * cluster_penalty
+    c_len_per_j = torch.where(valid_c, chain_len[chain_ids.clamp(min=0)], torch.zeros(J, dtype=torch.float32))
+    d_root = dist_geo[0].float()
+    u_val = chain_u.float()
+    close_neighbors = (dist_euc < 0.06).sum(dim=-1).float().clamp(min=1.0)
+    cluster_penalty = close_neighbors.pow(-1.5)
+    distal_bonus = 0.35 + 0.65 * u_val.pow(1.5)
+    chain_weight = (c_len_per_j + 0.02).pow(1.5)
+    scores = chain_weight * (0.25 + d_root) * distal_bonus * cluster_penalty
+    scores[0] = 0.0
 
     # Greedy spatially-diverse selection across distinct body regions / chains
     selected: list[int] = []
     used_chains: set[int] = set()
+    cids_list = chain_ids.tolist()
     k = min(num_pins, J - 1)
+    cand_weights = scores.clone()
 
     for _ in range(k):
-        cand_weights = scores.clone()
-        cand_weights[0] = 0.0
-        for s in selected:
-            cand_weights[s] = 0.0
-            # Suppress joints very close to an already-pinned joint (prevents 2 pins on 1 hand!)
-            too_close = dist_euc[s] < 0.10
-            cand_weights[too_close] *= 0.02
-            # Mildly discourage picking twice from the exact same chain
-            scid = int(chain_ids[s].item())
-            if scid in used_chains:
-                cand_weights[chain_ids == scid] *= 0.15
-
         if float(cand_weights.max().item()) <= 1e-12:
             remaining = [j for j in range(1, J) if j not in selected]
             if not remaining:
@@ -1046,7 +1031,12 @@ def select_major_effector_pins(
             pick = rng.choices(range(J), weights=probs.tolist(), k=1)[0]
 
         selected.append(pick)
-        used_chains.add(int(chain_ids[pick].item()))
+        scid = int(cids_list[pick])
+        cand_weights[pick] = 0.0
+        cand_weights[dist_euc[pick] < 0.10] *= 0.02
+        if scid not in used_chains:
+            used_chains.add(scid)
+            cand_weights[chain_ids == scid] *= 0.15
 
     return selected
 
@@ -1446,11 +1436,30 @@ def build_paired_twin_sample(
     return sample_s, sample_twin, orig_to_twin
 
 
-def collate_rig_batch(samples: Sequence[dict[str, Tensor]]) -> dict[str, Tensor]:
+def _joint_bucket_size(num_joints: int) -> int:
+    """Pad joint dimension up to the nearest joint-count bucket boundary (32, 64, 96, ...).
+
+    Every boundary is a multiple of 16, eliminating PyTorch SDPA backward `(J % 16)`
+    recompiles under `torch.compile(..., dynamic=True)` and maximizing Tensor Core alignment.
+    """
+    if num_joints <= 32:
+        return 32
+    if num_joints <= 64:
+        return 64
+    if num_joints <= 96:
+        return 96
+    return ((num_joints + 15) // 16) * 16
+
+
+def collate_rig_batch(
+    samples: Sequence[dict[str, Tensor]],
+    pad_to_bucket: bool = False,
+) -> dict[str, Tensor]:
     """Collate heterogeneous-joint samples into a single padded batch dictionary."""
     B = len(samples)
     T = int(samples[0]["x"].shape[0])
-    J_max = max(int(s["x"].shape[1]) for s in samples)
+    J_raw = max(int(s["x"].shape[1]) for s in samples)
+    J_max = _joint_bucket_size(J_raw) if pad_to_bucket else J_raw
 
     x = torch.zeros((B, T, J_max, STATE_DIM), dtype=torch.float32)
     c = torch.zeros((B, T, J_max, COND_DIM), dtype=torch.float32)

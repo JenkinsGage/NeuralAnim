@@ -41,6 +41,7 @@ from typing import Any, Sequence
 import numpy as np
 import torch
 from torch import Tensor
+from torch.utils.data import DataLoader, Dataset
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
@@ -900,6 +901,149 @@ def _collate_twin_mappings(mappings: Sequence[Tensor], j_s_max: int) -> Tensor:
     return out
 
 
+def _split_chunks(idxs: Sequence[int], n_chunks: int) -> list[list[int]]:
+    n_chunks = max(1, min(n_chunks, len(idxs)))
+    size = math.ceil(len(idxs) / n_chunks)
+    return [list(idxs[i : i + size]) for i in range(0, len(idxs), size)]
+
+
+class _StepPlannedMicroBatchSampler:
+    """Plans micro-batch specs `(clip_idxs, target_T, use_twin, micro_seed)` per epoch.
+
+    Critically rolls the `twin_prob` decision ONCE per optimizer step (shared across all
+    `grad_accum` micro-batches of that step) so the effective twin rate stays strictly
+    equal to `twin_prob` (e.g. 0.25) regardless of `--grad-accum`.
+    """
+
+    def __init__(
+        self,
+        base_sampler: MorphologyBalancedBucketSampler,
+        grad_accum: int,
+        twin_prob: float,
+        no_aug: bool,
+        seed: int = 42,
+    ) -> None:
+        self.base_sampler = base_sampler
+        self.grad_accum = max(1, int(grad_accum))
+        self.twin_prob = float(twin_prob)
+        self.no_aug = bool(no_aug)
+        self.seed = int(seed)
+        self._epoch = 0
+
+    def set_epoch(self, epoch: int) -> None:
+        self._epoch = int(epoch)
+        self.base_sampler.set_epoch(self._epoch)
+
+    def __len__(self) -> int:
+        n_base = len(self.base_sampler)
+        return max(self.grad_accum, math.ceil(n_base / self.grad_accum) * self.grad_accum)
+
+    def __iter__(self):
+        rng = random.Random(self.seed + 10007 * (self._epoch + 1))
+        raw_batches = list(self.base_sampler)
+        if not raw_batches:
+            return
+        # Pad tail so every epoch yields an exact multiple of grad_accum micro-batches
+        rem = len(raw_batches) % self.grad_accum
+        if rem != 0:
+            raw_batches.extend(raw_batches[: self.grad_accum - rem])
+
+        for step_group in range(0, len(raw_batches), self.grad_accum):
+            use_twin_step = (rng.random() < self.twin_prob) and (not self.no_aug)
+            for acc_i in range(self.grad_accum):
+                clip_idxs, target_T = raw_batches[step_group + acc_i]
+                micro_seed = rng.randint(0, 2**31 - 1)
+                yield (tuple(clip_idxs), int(target_T), bool(use_twin_step), int(micro_seed))
+
+
+class _RigMicroBatchDataset(Dataset):
+    """Picklable worker dataset that performs CPU augmentation & collation off the main thread.
+
+    Used with `DataLoader(..., batch_size=None, sampler=_StepPlannedMicroBatchSampler)` so
+    persistent workers stay alive across epochs without respawning.
+    """
+
+    def __init__(
+        self,
+        clips: Sequence[LoadedClip],
+        aug_cfg: AugmentConfig,
+        pad_to_bucket: bool = True,
+        chunk_heavy_batches: bool = True,
+    ) -> None:
+        self.clips = list(clips)
+        self.aug_cfg = aug_cfg
+        self.pad_to_bucket = bool(pad_to_bucket)
+        self.chunk_heavy_batches = bool(chunk_heavy_batches)
+
+    def __len__(self) -> int:
+        return len(self.clips)
+
+    def __getitem__(self, spec: tuple[tuple[int, ...], int, bool, int]) -> dict[str, Any]:
+        clip_idxs, target_T, use_twin, micro_seed = spec
+        rng = random.Random(micro_seed)
+        max_j_in_batch = max(self.clips[idx].num_joints for idx in clip_idxs)
+        is_heavy = (target_T >= 48) or (max_j_in_batch > 64)
+
+        if use_twin:
+            # Cap twin consistency sub-batch to <= B // 2 so paired (S, S') never exceeds normal VRAM.
+            twin_idxs = list(clip_idxs[: max(1, len(clip_idxs) // 2)])
+            n_chunks = 2 if (self.chunk_heavy_batches and is_heavy and len(twin_idxs) >= 2) else 1
+            chunks_out: list[dict[str, Any]] = []
+            total_n = float(len(twin_idxs))
+            for ch in _split_chunks(twin_idxs, n_chunks):
+                s_list, t_list, map_list = [], [], []
+                for idx in ch:
+                    s_item, t_item, m_item = build_paired_twin_sample(
+                        self.clips[idx],
+                        target_T=target_T,
+                        cfg=self.aug_cfg,
+                        rng=rng,
+                        apply_tag_dropout=True,
+                    )
+                    s_list.append(s_item)
+                    t_list.append(t_item)
+                    map_list.append(m_item)
+                b_s = collate_rig_batch(s_list, pad_to_bucket=self.pad_to_bucket)
+                b_t = collate_rig_batch(t_list, pad_to_bucket=self.pad_to_bucket)
+                shared_map = _collate_twin_mappings(map_list, b_s["x"].shape[2])
+                chunks_out.append(
+                    {
+                        "b_s": b_s,
+                        "b_t": b_t,
+                        "shared_map": shared_map,
+                        "weight": len(ch) / total_n,
+                    }
+                )
+            return {"use_twin": True, "target_T": target_T, "chunks": chunks_out}
+
+        n_chunks = (
+            2
+            if (self.chunk_heavy_batches and (target_T * max_j_in_batch >= 3072) and len(clip_idxs) >= 4)
+            else 1
+        )
+        chunks_out = []
+        total_n = float(len(clip_idxs))
+        for ch in _split_chunks(clip_idxs, n_chunks):
+            samples = [
+                build_clip_sample(
+                    self.clips[idx],
+                    target_T=target_T,
+                    cfg=self.aug_cfg,
+                    rng=rng,
+                    deterministic=False,
+                    apply_tag_dropout=True,
+                )
+                for idx in ch
+            ]
+            batch = collate_rig_batch(samples, pad_to_bucket=self.pad_to_bucket)
+            chunks_out.append({"batch": batch, "weight": len(ch) / total_n})
+        return {"use_twin": False, "target_T": target_T, "chunks": chunks_out}
+
+
+def _to_device_dict(d: dict[str, Tensor], device: torch.device) -> dict[str, Tensor]:
+    return {k: v.to(device, non_blocking=True) for k, v in d.items()}
+
+
 # ---------------------------------------------------------------------------
 # Main Production Training Loop
 # ---------------------------------------------------------------------------
@@ -938,22 +1082,28 @@ def _train(args: argparse.Namespace, ctx: dict[str, Any]) -> dict[str, Any]:
 
     cfg = ModelConfig.from_preset(args.config)
     model = RigFlowTransformer(cfg).to(device)
-    use_grad_ckpt = (
-        True
-        if args.grad_checkpoint
-        else (False if args.no_grad_checkpoint else (args.config == "pilot_l4"))
-    )
+    use_grad_ckpt = True if args.grad_checkpoint else False
     model.set_grad_checkpointing(use_grad_ckpt)
     ema = ModelEMA(model, decay=args.ema_decay)
     grad_accum = max(1, int(args.grad_accum))
+    num_workers = max(0, int(args.num_workers))
+    compile_backend = "none"
+    if args.compile and device.type == "cuda":
+        try:
+            import triton  # type: ignore[import-not-found]  # noqa: F401
+
+            compile_backend = "inductor"
+        except ImportError:
+            compile_backend = "aot_eager"
+        # Use dynamic=True (default mode, NEVER reduce-overhead CUDA Graphs for variable (T, J))
+        model = torch.compile(model, backend=compile_backend, dynamic=True)  # type: ignore[assignment]
+
     print(
         f"RigFlowTransformer params: {model.num_parameters():,} ({model.num_parameters() / 1e6:.2f}M) | "
-        f"grad_checkpoint={use_grad_ckpt} | batch_size={args.batch_size} x grad_accum={grad_accum} "
-        f"(eff_B={args.batch_size * grad_accum})"
+        f"grad_checkpoint={use_grad_ckpt} | compile={compile_backend} | "
+        f"batch_size={args.batch_size} x grad_accum={grad_accum} (eff_B={args.batch_size * grad_accum}) | "
+        f"num_workers={num_workers}"
     )
-
-    if args.compile and device.type == "cuda":
-        model = torch.compile(model)  # type: ignore[assignment]
 
     aug_cfg = AugmentConfig(
         prob_single_frame=0.30,
@@ -969,7 +1119,31 @@ def _train(args: argparse.Namespace, ctx: dict[str, Any]) -> dict[str, Any]:
         biped_cap=args.biped_cap,
         steps_per_epoch=max(1, math.ceil(len(train_clips) / args.batch_size)),
         seed=args.seed,
+        t1_batch_mult=args.t1_batch_mult,
     )
+    step_sampler = _StepPlannedMicroBatchSampler(
+        base_sampler=sampler,
+        grad_accum=grad_accum,
+        twin_prob=args.twin_prob,
+        no_aug=args.no_aug,
+        seed=args.seed + 17,
+    )
+    worker_dataset = _RigMicroBatchDataset(
+        clips=train_clips,
+        aug_cfg=aug_cfg,
+        pad_to_bucket=True,
+        chunk_heavy_batches=True,
+    )
+    loader_kwargs: dict[str, Any] = {
+        "batch_size": None,
+        "sampler": step_sampler,
+        "num_workers": num_workers,
+        "pin_memory": (device.type == "cuda"),
+    }
+    if num_workers > 0:
+        loader_kwargs["persistent_workers"] = True
+        loader_kwargs["prefetch_factor"] = max(1, int(args.prefetch_factor))
+    train_loader = DataLoader(worker_dataset, **loader_kwargs)
 
     loss_cfg = LossConfig(use_logit_normal_tau=True)
     loss_fn = RigFlowLoss(loss_cfg)
@@ -1034,24 +1208,15 @@ def _train(args: argparse.Namespace, ctx: dict[str, Any]) -> dict[str, Any]:
     render_previews = not args.no_previews
 
     step = start_step
-    epoch = 0
+    epoch = start_step  # advance epoch seed cleanly on resume so data order doesn't repeat
     last_save_time = time.monotonic()
     last_metrics: dict[str, float] = {}
     last_val_metrics: dict[str, float] = {}
-    rng = random.Random(args.seed + start_step)
 
-    def _backward_twin_chunk(chunk_idxs: Sequence[int], target_T: int, loss_scale: float) -> dict[str, float]:
-        s_list, t_list, map_list = [], [], []
-        for idx in chunk_idxs:
-            s_item, t_item, m_item = build_paired_twin_sample(
-                train_clips[idx], target_T=target_T, cfg=aug_cfg, rng=rng, apply_tag_dropout=True
-            )
-            s_list.append(s_item)
-            t_list.append(t_item)
-            map_list.append(m_item)
-        b_s = {k: v.to(device, non_blocking=True) for k, v in collate_rig_batch(s_list).items()}
-        b_t = {k: v.to(device, non_blocking=True) for k, v in collate_rig_batch(t_list).items()}
-        shared_map = _collate_twin_mappings(map_list, b_s["x"].shape[2]).to(device)
+    def _backward_twin_chunk(chunk_payload: dict[str, Any], loss_scale: float) -> dict[str, float]:
+        b_s = _to_device_dict(chunk_payload["b_s"], device)
+        b_t = _to_device_dict(chunk_payload["b_t"], device)
+        shared_map = chunk_payload["shared_map"].to(device, non_blocking=True)
 
         x_tau_s, v_tgt_s, tau = make_rectified_flow_step(b_s["x"], b_s["joint_mask"], logit_normal=True)
         x_tau_t, v_tgt_t, _ = make_rectified_flow_step(b_t["x"], b_t["joint_mask"], tau=tau)
@@ -1109,15 +1274,8 @@ def _train(args: argparse.Namespace, ctx: dict[str, Any]) -> dict[str, Any]:
         (loss * loss_scale).backward()
         return {k: float(v.item()) for k, v in {**met_s, **met_twin}.items()}
 
-    def _backward_std_chunk(chunk_idxs: Sequence[int], target_T: int, loss_scale: float) -> dict[str, float]:
-        samples = [
-            build_clip_sample(
-                train_clips[idx], target_T=target_T, cfg=aug_cfg, rng=rng,
-                deterministic=False, apply_tag_dropout=True,
-            )
-            for idx in chunk_idxs
-        ]
-        batch = {k: v.to(device, non_blocking=True) for k, v in collate_rig_batch(samples).items()}
+    def _backward_std_chunk(chunk_payload: dict[str, Any], loss_scale: float) -> dict[str, float]:
+        batch = _to_device_dict(chunk_payload["batch"], device)
         x_tau, v_tgt, tau = make_rectified_flow_step(batch["x"], batch["joint_mask"], logit_normal=True)
 
         with torch.amp.autocast(
@@ -1140,11 +1298,6 @@ def _train(args: argparse.Namespace, ctx: dict[str, Any]) -> dict[str, Any]:
         (loss * loss_scale).backward()
         return {k: float(v.item()) for k, v in metrics.items()}
 
-    def _split_chunks(idxs: Sequence[int], n_chunks: int) -> list[list[int]]:
-        n_chunks = max(1, min(n_chunks, len(idxs)))
-        size = math.ceil(len(idxs) / n_chunks)
-        return [list(idxs[i : i + size]) for i in range(0, len(idxs), size)]
-
     model.train()
     optimizer.zero_grad(set_to_none=True)
     accum_count = 0
@@ -1154,40 +1307,24 @@ def _train(args: argparse.Namespace, ctx: dict[str, Any]) -> dict[str, Any]:
     accum_last_T = 1
 
     while step < args.steps:
-        sampler.set_epoch(epoch)
+        step_sampler.set_epoch(epoch)
         epoch += 1
-        for clip_idxs, target_T in sampler:
+        for micro_payload in train_loader:
             if step >= args.steps:
                 break
 
-            use_twin = (rng.random() < args.twin_prob) and (not args.no_aug)
-            max_j_in_batch = max(train_clips[idx].num_joints for idx in clip_idxs)
-            is_heavy = (target_T >= 48) or (max_j_in_batch > 64)
-
-            if use_twin:
-                # Cap twin consistency sub-batch to <= B // 2 so paired (S, S') never exceeds normal VRAM.
-                # On heavy batches (T >= 48 or J > 64), split into 2 micro-chunks with internal grad accum.
-                twin_idxs = list(clip_idxs[: max(1, len(clip_idxs) // 2)])
-                n_chunks = 2 if (is_heavy and len(twin_idxs) >= 2) else 1
-                chunks = _split_chunks(twin_idxs, n_chunks)
-                total_n = float(len(twin_idxs))
-                micro_met: dict[str, float] = {}
-                for ch in chunks:
-                    w_ch = len(ch) / total_n
-                    cm = _backward_twin_chunk(ch, target_T, loss_scale=w_ch / float(grad_accum))
-                    for k, v in cm.items():
-                        micro_met[k] = micro_met.get(k, 0.0) + v * w_ch
-            else:
-                # On heavy standard batches (T >= 48 and J > 64), split B // 2 + B // 2 to keep VRAM flat.
-                n_chunks = 2 if (target_T >= 48 and max_j_in_batch > 64 and len(clip_idxs) >= 4) else 1
-                chunks = _split_chunks(clip_idxs, n_chunks)
-                total_n = float(len(clip_idxs))
-                micro_met = {}
-                for ch in chunks:
-                    w_ch = len(ch) / total_n
-                    cm = _backward_std_chunk(ch, target_T, loss_scale=w_ch / float(grad_accum))
-                    for k, v in cm.items():
-                        micro_met[k] = micro_met.get(k, 0.0) + v * w_ch
+            use_twin = bool(micro_payload["use_twin"])
+            target_T = int(micro_payload["target_T"])
+            chunks = micro_payload["chunks"]
+            micro_met: dict[str, float] = {}
+            for ch in chunks:
+                w_ch = float(ch["weight"])
+                if use_twin:
+                    cm = _backward_twin_chunk(ch, loss_scale=w_ch / float(grad_accum))
+                else:
+                    cm = _backward_std_chunk(ch, loss_scale=w_ch / float(grad_accum))
+                for k, v in cm.items():
+                    micro_met[k] = micro_met.get(k, 0.0) + v * w_ch
 
             for k, v in micro_met.items():
                 accum_metrics_sum[k] = accum_metrics_sum.get(k, 0.0) + v
@@ -1311,6 +1448,19 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--steps", type=int, default=100_000)
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--grad-accum", type=int, default=1, help="Gradient accumulation micro-batches per optimizer step.")
+    p.add_argument("--t1-batch-mult", type=int, default=4, help="Batch-size multiplier for cheap T=1 Auto-Poser steps.")
+    p.add_argument(
+        "--num-workers",
+        type=int,
+        default=(0 if os.name == "nt" else 4),
+        help="DataLoader worker processes for CPU augmentation/collation (default 4 on Linux, 0 on Windows).",
+    )
+    p.add_argument(
+        "--prefetch-factor",
+        type=int,
+        default=4,
+        help="Batches prefetched per DataLoader worker when --num-workers > 0.",
+    )
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--weight-decay", type=float, default=1e-2)
     p.add_argument("--warmup-steps", type=int, default=1000)
@@ -1326,14 +1476,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--log-every", type=int, default=50)
     p.add_argument("--save-interval-min", type=float, default=20.0, help="Checkpoint interval in minutes (default 20).")
     p.add_argument("--resume", type=str, default="auto", help="'auto', 'none', or explicit checkpoint path.")
-    p.add_argument("--compile", action="store_true", help="Enable torch.compile on CUDA.")
+    p.add_argument("--compile", action="store_true", help="Enable torch.compile(dynamic=True) on CUDA.")
     p.add_argument(
         "--grad-checkpoint", action="store_true",
-        help="Enable activation checkpointing on Transformer blocks (enabled by default for pilot_l4).",
+        help="Enable activation checkpointing on Transformer blocks (off by default; use to fit larger B).",
     )
     p.add_argument(
         "--no-grad-checkpoint", action="store_true",
-        help="Disable activation checkpointing even for pilot_l4.",
+        help="(Default) Disable activation checkpointing on Transformer blocks.",
     )
     p.add_argument("--no-aug", action="store_true", help="Disable online topology augmentations.")
     p.add_argument("--no-wandb", action="store_true", help="Disable W&B logging.")

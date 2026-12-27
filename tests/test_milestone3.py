@@ -522,3 +522,68 @@ def test_worst_case_l4_vram_and_loss_scale_balance() -> None:
         peak_gib = torch.cuda.max_memory_allocated(device) / (1024.0 ** 3)
         # Strictly well below 16 GiB L4 budget (measured ~1.8 GiB on RTX 3070 Ti!)
         assert peak_gib < 6.0, f"Worst-case T=64, J=96, twin=True peak VRAM too high: {peak_gib:.2f} GiB"
+
+
+@pytest.mark.skipif(not SHARDS_DIR.exists(), reason="data/shards_sample not present")
+def test_dataloader_workers_and_grad_accum_twin_rate(tmp_path: Path) -> None:
+    """Verify --num-workers CLI, bucket-padded J % 16 == 0, and exact 0.25 twin rate under grad_accum > 1."""
+    from src.augment import AugmentConfig, MorphologyBalancedBucketSampler, PackedShardDataset
+    from src.train import _RigMicroBatchDataset, _StepPlannedMicroBatchSampler
+
+    ds = PackedShardDataset(SHARDS_DIR, max_joints=96)
+    aug_cfg = AugmentConfig(prob_single_frame=0.30, temporal_min_frames=8, temporal_max_frames=16, max_joints=96)
+
+    # 1. Verify twin_prob stays ~0.25 (NOT 1 - 0.75^2 = 0.4375) when grad_accum == 2
+    base_sampler = MorphologyBalancedBucketSampler(
+        ds.clips, batch_size=4, aug_cfg=aug_cfg, steps_per_epoch=400, seed=123
+    )
+    step_sampler = _StepPlannedMicroBatchSampler(
+        base_sampler=base_sampler, grad_accum=2, twin_prob=0.25, no_aug=False, seed=456
+    )
+    step_sampler.set_epoch(0)
+    specs = list(step_sampler)
+    assert len(specs) % 2 == 0
+    step_twin_flags: list[bool] = []
+    for i in range(0, len(specs), 2):
+        # Both micro-batches of an optimizer step share the exact same twin decision
+        assert specs[i][2] == specs[i + 1][2]
+        step_twin_flags.append(specs[i][2])
+    twin_rate = sum(step_twin_flags) / float(len(step_twin_flags))
+    assert 0.18 <= twin_rate <= 0.32, f"Expected twin rate ~0.25 under grad_accum=2, got {twin_rate:.3f}"
+
+    # 2. Verify worker dataset pads J to {32, 64, 96} (multiples of 16 for zero SDPA compile breaks)
+    wds = _RigMicroBatchDataset(ds.clips, aug_cfg, pad_to_bucket=True, chunk_heavy_batches=True)
+    for sp in specs[:8]:
+        payload = wds[sp]
+        for ch in payload["chunks"]:
+            if payload["use_twin"]:
+                assert ch["b_s"]["x"].shape[2] in (32, 64, 96)
+                assert ch["b_t"]["x"].shape[2] in (32, 64, 96)
+            else:
+                assert ch["batch"]["x"].shape[2] in (32, 64, 96)
+
+    # 3. Verify --num-workers 2 --grad-accum 2 end-to-end inside src/train.py
+    out_dir = tmp_path / "run_workers"
+    args = parse_args(
+        [
+            "--data", str(SHARDS_DIR),
+            "--out", str(out_dir),
+            "--config", "pilot_l4",
+            "--steps", "4",
+            "--batch-size", "4",
+            "--grad-accum", "2",
+            "--num-workers", "2",
+            "--prefetch-factor", "2",
+            "--temporal-min-T", "8",
+            "--temporal-max-T", "12",
+            "--val-every", "4",
+            "--val-heun-steps", "4",
+            "--log-every", "2",
+            "--no-wandb",
+            "--no-previews",
+            "--resume", "none",
+        ]
+    )
+    summary = train(args)
+    assert summary["step"] == 4
+    assert math.isfinite(summary["train"]["loss_total"])
