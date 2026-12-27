@@ -10,18 +10,31 @@ Supports:
       inbetween_fk_mpjpe, autopose_pinned_err, autopose_fk_mpjpe, bone_len_drift, contact_acc
   - W&B logging (with `--no-wandb` fallback) + periodic 3D stick-figure preview renders/GIFs
   - Atomic `latest.pt` + `best_val.pt` checkpointing every 20 minutes and `--resume auto`
+  - Disconnect-proof monitoring inside `--out` (Drive), written by a background thread and throttled to
+    once every `--monitor-every` steps (default 100) or at validation:
+      metrics.csv, status.json, previews/step_<N>.gif, loss_curve.png
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
+import csv
+import io
 import json
 import math
+import os
 import random
 import shutil
+import struct
 import sys
+import tempfile
+import threading
 import time
+import zlib
+from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -154,20 +167,537 @@ def render_stick_figure_gif(
         imageio.mimsave(out_path, frames, fps=fps, loop=0)
         return out_path
     except Exception:
-        try:
-            from PIL import Image  # type: ignore[import-not-found]
+        pass
+    try:
+        from PIL import Image  # type: ignore[import-not-found]
 
-            pil_frames = [Image.fromarray(f) for f in frames]
-            if len(pil_frames) > 1:
-                pil_frames[0].save(
-                    out_path, save_all=True, append_images=pil_frames[1:], duration=int(1000 / fps), loop=0
+        pil_frames = [Image.fromarray(f) for f in frames]
+        pil_frames[0].save(
+            out_path, format="GIF", save_all=True, append_images=pil_frames[1:], duration=int(1000 / fps), loop=0
+        )
+        return out_path
+    except Exception:
+        pass
+    try:
+        out_path.write_bytes(encode_gif(frames, fps=fps))
+        return out_path
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Dependency-free GIF / PNG encoders (fallbacks when imageio/PIL/matplotlib are missing)
+# ---------------------------------------------------------------------------
+
+
+def _lzw_compress(data: bytes, min_code_size: int) -> bytes:
+    """Variable-width GIF LZW encoder (codes up to 12 bits, clear-code reset when the table is full)."""
+    clear, eoi = 1 << min_code_size, (1 << min_code_size) + 1
+    out = bytearray()
+    acc = 0
+    nbits = 0
+    code_size = min_code_size + 1
+    next_code = eoi + 1
+    table: dict[int, int] = {}
+
+    def put(code: int) -> None:
+        nonlocal acc, nbits
+        acc |= code << nbits
+        nbits += code_size
+        while nbits >= 8:
+            out.append(acc & 0xFF)
+            acc >>= 8
+            nbits -= 8
+
+    put(clear)
+    prefix = data[0]
+    for k in data[1:]:
+        key = (prefix << 8) | k
+        code = table.get(key)
+        if code is not None:
+            prefix = code
+            continue
+        put(prefix)
+        if next_code < 4096:
+            table[key] = next_code
+            next_code += 1
+            # Decoder lags one entry behind the encoder -> widen once next_code passes 2^code_size
+            if next_code == (1 << code_size) + 1 and code_size < 12:
+                code_size += 1
+        else:
+            put(clear)
+            table.clear()
+            code_size = min_code_size + 1
+            next_code = eoi + 1
+        prefix = k
+    put(prefix)
+    # The decoder still adds one entry after the final code before reading EOI
+    if next_code == (1 << code_size) and code_size < 12:
+        code_size += 1
+    put(eoi)
+    if nbits:
+        out.append(acc & 0xFF)
+    return bytes(out)
+
+
+def encode_gif(frames: Sequence[np.ndarray], fps: int = 15) -> bytes:
+    """Encode (H, W, 3) uint8 RGB frames as a looping GIF89a with a shared global palette."""
+    stack = np.stack([np.asarray(f, dtype=np.uint8) for f in frames])
+    N, H, W, _ = stack.shape
+    packed = (stack[..., 0].astype(np.int32) << 16) | (stack[..., 1].astype(np.int32) << 8) | stack[..., 2]
+    colors, inverse = np.unique(packed.reshape(-1), return_inverse=True)
+    if len(colors) > 256:  # quantize to 3-3-2 bits per channel
+        q = (stack[..., 0] & 0xE0).astype(np.int32) << 16 | (stack[..., 1] & 0xE0).astype(np.int32) << 8 | (
+            stack[..., 2] & 0xC0
+        )
+        colors, inverse = np.unique(q.reshape(-1), return_inverse=True)
+    indices = inverse.reshape(N, H * W).astype(np.uint8)
+    min_code_size = max(2, int(math.ceil(math.log2(max(len(colors), 2)))))
+    palette = np.zeros((1 << min_code_size, 3), dtype=np.uint8)
+    palette[: len(colors), 0] = (colors >> 16) & 0xFF
+    palette[: len(colors), 1] = (colors >> 8) & 0xFF
+    palette[: len(colors), 2] = colors & 0xFF
+
+    out = bytearray(b"GIF89a")
+    out += struct.pack("<HHBBB", W, H, 0xF0 | (min_code_size - 1), 0, 0)
+    out += palette.tobytes()
+    out += b"\x21\xFF\x0BNETSCAPE2.0\x03\x01" + struct.pack("<H", 0) + b"\x00"
+    delay_cs = max(2, int(round(100.0 / max(fps, 1))))
+    for n in range(N):
+        out += b"\x21\xF9\x04\x00" + struct.pack("<H", delay_cs) + b"\x00\x00"
+        out += b"\x2C" + struct.pack("<HHHH", 0, 0, W, H) + b"\x00"
+        out.append(min_code_size)
+        lzw = _lzw_compress(indices[n].tobytes(), min_code_size)
+        for i in range(0, len(lzw), 255):
+            block = lzw[i : i + 255]
+            out.append(len(block))
+            out += block
+        out.append(0)
+    out.append(0x3B)
+    return bytes(out)
+
+
+def encode_png(img: np.ndarray) -> bytes:
+    """Encode an (H, W, 3) uint8 RGB image as PNG bytes using zlib only."""
+    img = np.ascontiguousarray(img, dtype=np.uint8)
+    H, W, _ = img.shape
+    raw = np.concatenate([np.zeros((H, 1), dtype=np.uint8), img.reshape(H, W * 3)], axis=1).tobytes()
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw, 6))
+        + chunk(b"IEND", b"")
+    )
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write to a sibling temp file then rename, so Drive readers never see a half-written file."""
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+
+
+_VAL_CURVE_KEYS = (
+    ("inbetween_fk_mpjpe_mm", "in-between FK MPJPE"),
+    ("autopose_fk_mpjpe_mm", "auto-pose FK MPJPE"),
+    ("autopose_pinned_err_mm", "auto-pose pin error"),
+)
+
+
+def render_loss_curve_png(
+    train_hist: Sequence[tuple[int, float]], val_hist: Sequence[tuple[int, dict[str, float]]]
+) -> bytes:
+    """Two-panel PNG: train loss_total (log-y) and held-out unseen-rig validation errors (mm)."""
+    try:
+        from matplotlib.backends.backend_agg import FigureCanvasAgg  # type: ignore[import-not-found]
+        from matplotlib.figure import Figure  # type: ignore[import-not-found]
+    except Exception:
+        return _render_loss_curve_fallback(train_hist, val_hist)
+
+    fig = Figure(figsize=(11, 4.2), dpi=100)
+    FigureCanvasAgg(fig)
+    ax_tr, ax_val = fig.subplots(1, 2)
+    if train_hist:
+        s, l = zip(*train_hist)
+        ax_tr.plot(s, l, lw=1.0, color="tab:blue")
+        if min(l) > 0:
+            ax_tr.set_yscale("log")
+    ax_tr.set_title("train loss_total (window mean)")
+    ax_tr.set_xlabel("step")
+    ax_tr.grid(alpha=0.3)
+    for key, label in _VAL_CURVE_KEYS:
+        pts = [(s, m[key]) for s, m in val_hist if key in m]
+        if pts:
+            xs, ys = zip(*pts)
+            ax_val.plot(xs, ys, marker="o", ms=3, lw=1.2, label=label)
+    ax_val.set_title("held-out unseen-rig val (mm)")
+    ax_val.set_xlabel("step")
+    ax_val.grid(alpha=0.3)
+    if val_hist:
+        ax_val.legend(fontsize=8)
+    fig.tight_layout()
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png")
+    return buf.getvalue()
+
+
+def _render_loss_curve_fallback(
+    train_hist: Sequence[tuple[int, float]], val_hist: Sequence[tuple[int, dict[str, float]]]
+) -> bytes:
+    """Unlabelled NumPy-rasterized curves (left: log train loss, right: val mm) when matplotlib is absent."""
+    H, W = 300, 400
+    canvas = np.full((H, 2 * W, 3), 255, dtype=np.uint8)
+    series_by_panel: list[list[tuple[list[tuple[int, float]], tuple[int, int, int]]]] = [
+        [([(s, math.log10(max(v, 1e-12))) for s, v in train_hist], (31, 119, 180))],
+        [
+            ([(s, m[k]) for s, m in val_hist if k in m], col)
+            for (k, _), col in zip(_VAL_CURVE_KEYS, ((255, 127, 14), (44, 160, 44), (214, 39, 40)))
+        ],
+    ]
+    pad = 20
+    for panel, series in enumerate(series_by_panel):
+        x_off = panel * W
+        for x0, y0, x1, y1 in ((pad, pad, W - pad, pad), (pad, H - pad, W - pad, H - pad),
+                               (pad, pad, pad, H - pad), (W - pad, pad, W - pad, H - pad)):
+            _draw_line(canvas, x0 + x_off, y0, x1 + x_off, y1, (180, 180, 180))
+        pts_all = [p for pts, _ in series for p in pts]
+        if not pts_all:
+            continue
+        s_min, s_max = min(p[0] for p in pts_all), max(p[0] for p in pts_all)
+        v_min, v_max = min(p[1] for p in pts_all), max(p[1] for p in pts_all)
+        for pts, col in series:
+            uv = [
+                (
+                    x_off + pad + int((s - s_min) / max(s_max - s_min, 1) * (W - 2 * pad)),
+                    H - pad - int((v - v_min) / max(v_max - v_min, 1e-12) * (H - 2 * pad)),
                 )
-            else:
-                pil_frames[0].save(out_path.with_suffix(".png"))
-                return out_path.with_suffix(".png")
-            return out_path
+                for s, v in pts
+            ]
+            for (ua, va), (ub, vb) in zip(uv[:-1], uv[1:]):
+                _draw_line(canvas, ua, va, ub, vb, col)
+            for u, v in uv:
+                canvas[max(v - 1, 0) : v + 2, max(u - 1, 0) : u + 2] = col
+    return encode_png(canvas)
+
+
+# ---------------------------------------------------------------------------
+# Throttled, disconnect-proof run monitor writing into --out (Google Drive)
+# ---------------------------------------------------------------------------
+
+
+_CSV_LEAD_COLS = ("step", "split", "wall_time")
+
+
+class RunMonitor:
+    """Mirrors training progress into the `--out` folder so it can be watched from Google Drive.
+
+    Files: `metrics.csv` (wide; one `train` row per flush window holding per-key means, one `val` row
+    per validation), `status.json` (atomic overwrite), `previews/step_<N>.gif`, `loss_curve.png`.
+
+    The per-step cost is a handful of float additions on already-host-side metrics. All filesystem
+    I/O runs on one background writer thread and is only scheduled by `flush()` (every `every` steps,
+    at validation and on exit). If the Drive mount stalls, new status/plot writes are skipped and CSV
+    rows stay buffered until the writer catches up, so the GPU loop never waits on Drive FUSE.
+    """
+
+    _MAX_PENDING = 4
+
+    def __init__(
+        self,
+        out_dir: Path,
+        total_steps: int,
+        start_step: int = 0,
+        every: int = 100,
+        run_info: dict[str, Any] | None = None,
+    ) -> None:
+        self.out_dir = Path(out_dir)
+        self.preview_dir = self.out_dir / "previews"
+        self.csv_path = self.out_dir / "metrics.csv"
+        self.status_path = self.out_dir / "status.json"
+        self.curve_path = self.out_dir / "loss_curve.png"
+        self.total_steps = int(total_steps)
+        self.every = max(1, int(every))
+        self.run_info = dict(run_info or {})
+
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="run-monitor")
+        self._pending: list[Future] = []
+        self._lock = threading.Lock()
+        self._rows: list[dict[str, str]] = []  # CSV rows not yet handed to the writer
+        self._csv_header: list[str] | None = None  # owned by the writer thread after __init__
+        self._staging = Path(tempfile.mkdtemp(prefix="neuralanim_previews_"))
+        self._warned = False
+        self._closed = False
+
+        self._win_sum: dict[str, float] = {}
+        self._win_cnt: dict[str, int] = {}
+        self._win_steps = 0
+        self.train_hist: list[tuple[int, float]] = []
+        self.val_hist: list[tuple[int, dict[str, float]]] = []
+        self.last_step = int(start_step)
+        self.latest_train: dict[str, float] = {}
+        self.latest_val: dict[str, float] = {}
+        self.latest_val_step: int | None = None
+        self.latest_preview: str | None = None
+        self.best_val: float | None = None
+
+        now = time.monotonic()
+        self._session_t0, self._session_step0 = now, int(start_step)
+        self._rate_t0, self._rate_step0 = now, int(start_step)
+        self._paused_s = 0.0
+        self._session_paused_s = 0.0
+        self.steps_per_sec = 0.0
+
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.preview_dir.mkdir(parents=True, exist_ok=True)
+        self._load_existing(int(start_step))
+
+    # -- startup ---------------------------------------------------------------------------
+
+    def _load_existing(self, start_step: int) -> None:
+        """Reload history for curves; drop rows newer than the resumed checkpoint (they will be redone)."""
+        if not self.csv_path.exists():
+            return
+        try:
+            with open(self.csv_path, "r", newline="", encoding="utf-8") as f:
+                reader = csv.DictReader(f)
+                header = list(reader.fieldnames or [])
+                rows = list(reader)
+        except Exception as exc:
+            print(f"[monitor] could not read {self.csv_path} ({exc}); starting a fresh metrics.csv")
+            with contextlib.suppress(Exception):
+                os.replace(self.csv_path, self.csv_path.with_suffix(".csv.bak"))
+            return
+        kept: list[dict[str, str]] = []
+        for r in rows:
+            try:
+                s = int(float(r.get("step") or "nan"))
+            except ValueError:
+                continue
+            if s > start_step:
+                continue
+            kept.append(r)
+            vals = {}
+            for k, v in r.items():
+                if k in _CSV_LEAD_COLS or k is None or v in ("", None):
+                    continue
+                with contextlib.suppress(ValueError, TypeError):
+                    vals[k] = float(v)
+            if r.get("split") == "train" and "loss_total" in vals:
+                self.train_hist.append((s, vals["loss_total"]))
+            elif r.get("split") == "val":
+                self.val_hist.append((s, vals))
+        if self.val_hist:
+            self.latest_val_step, self.latest_val = self.val_hist[-1]
+        self._csv_header = header or None
+        if len(kept) != len(rows):
+            try:
+                self._rewrite_csv(header, kept)
+            except Exception as exc:
+                print(f"[monitor] could not truncate {self.csv_path} to step {start_step} ({exc})")
+
+    # -- per-step (hot path, no I/O) ---------------------------------------------------------
+
+    def observe(self, step: int, metrics: dict[str, float]) -> None:
+        self.last_step = int(step)
+        self._win_steps += 1
+        for k, v in metrics.items():
+            if k == "step":
+                continue
+            self._win_sum[k] = self._win_sum.get(k, 0.0) + v
+            self._win_cnt[k] = self._win_cnt.get(k, 0) + 1
+
+    def should_flush(self, step: int) -> bool:
+        return step % self.every == 0
+
+    @contextlib.contextmanager
+    def paused(self):
+        """Exclude validation / checkpoint time from the reported training throughput."""
+        t0 = time.monotonic()
+        try:
+            yield
+        finally:
+            dt = time.monotonic() - t0
+            self._paused_s += dt
+            self._session_paused_s += dt
+
+    def staging_preview_path(self, step: int) -> Path:
+        """Local (non-Drive) path to render a preview into; `record_val` publishes it to Drive."""
+        return self._staging / f"step_{step:06d}.gif"
+
+    # -- validation ------------------------------------------------------------------------
+
+    def record_val(self, step: int, metrics: dict[str, float], preview_local: Path | None = None) -> None:
+        self.latest_val, self.latest_val_step = dict(metrics), int(step)
+        self.val_hist.append((int(step), dict(metrics)))
+        self._rows.append(self._make_row(step, "val", metrics))
+        if preview_local is not None and preview_local.exists():
+            dst = self.preview_dir / preview_local.name
+            self.latest_preview = str(dst.relative_to(self.out_dir)).replace("\\", "/")
+            self._submit(self._copy_preview, preview_local, dst, force=True)
+
+    # -- flushing --------------------------------------------------------------------------
+
+    @staticmethod
+    def _make_row(step: int, split: str, metrics: dict[str, float]) -> dict[str, str]:
+        row = {"step": str(int(step)), "split": split, "wall_time": datetime.now().isoformat(timespec="seconds")}
+        for k, v in metrics.items():
+            if k != "step":
+                row[k] = f"{float(v):.6g}"
+        return row
+
+    def _close_window(self, step: int) -> None:
+        if self._win_steps == 0:
+            return
+        means = {k: self._win_sum[k] / self._win_cnt[k] for k in self._win_sum}
+        self.latest_train = means
+        if "loss_total" in means:
+            self.train_hist.append((int(step), means["loss_total"]))
+        self._rows.append(self._make_row(step, "train", means))
+        self._win_sum, self._win_cnt, self._win_steps = {}, {}, 0
+
+    def _status(self, step: int, state: str, error: str | None) -> dict[str, Any]:
+        now = time.monotonic()
+        dt_train = (now - self._rate_t0) - self._paused_s
+        if step > self._rate_step0 and dt_train > 0:
+            self.steps_per_sec = (step - self._rate_step0) / dt_train
+        self._rate_t0, self._rate_step0, self._paused_s = now, step, 0.0
+        elapsed = now - self._session_t0
+        done = step - self._session_step0
+        eff_rate = done / elapsed if (done > 0 and elapsed > 0) else 0.0
+        remaining = max(self.total_steps - step, 0)
+        eta_h = (remaining / eff_rate / 3600.0) if eff_rate > 0 else None
+        status: dict[str, Any] = {
+            "state": state,
+            "step": int(step),
+            "total_steps": self.total_steps,
+            "progress_pct": round(100.0 * step / max(self.total_steps, 1), 2),
+            "steps_per_sec": round(self.steps_per_sec, 3),
+            "effective_steps_per_sec": round(eff_rate, 3),
+            "eta_hours": round(eta_h, 3) if eta_h is not None else None,
+            "eta_finish": (datetime.now() + timedelta(hours=eta_h)).isoformat(timespec="minutes")
+            if eta_h is not None
+            else None,
+            "elapsed_hours": round(elapsed / 3600.0, 3),
+            "train_loss": self.latest_train.get("loss_total"),
+            "train": {k: round(v, 6) for k, v in self.latest_train.items()},
+            "val_step": self.latest_val_step,
+            "val": {k: round(v, 6) for k, v in self.latest_val.items()},
+            "best_val": self.best_val,
+            "latest_preview": self.latest_preview,
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+            **self.run_info,
+        }
+        if error is not None:
+            status["error"] = error
+        return status
+
+    def flush(
+        self,
+        step: int,
+        best_val: float | None = None,
+        plot: bool = False,
+        state: str = "training",
+        error: str | None = None,
+        force: bool = False,
+    ) -> None:
+        """Schedule CSV append + status.json (+ loss_curve.png) writes on the background thread."""
+        if best_val is not None and math.isfinite(best_val):
+            self.best_val = float(best_val)
+        self._close_window(step)
+        status = self._status(step, state, error)
+        self._reap()
+        if not force and len(self._pending) >= self._MAX_PENDING:
+            return  # Drive is lagging: keep rows buffered, skip this status/plot refresh
+        with self._lock:
+            rows, self._rows = self._rows, []
+        if rows:
+            self._submit(self._write_csv_rows, rows, force=True)
+        self._submit(self._write_status, status, force=True)
+        if plot:
+            self._submit(self._write_curve, list(self.train_hist), list(self.val_hist), force=True)
+
+    def close(
+        self,
+        step: int | None = None,
+        best_val: float | None = None,
+        state: str = "finished",
+        error: str | None = None,
+    ) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.flush(self.last_step if step is None else step, best_val=best_val, plot=True, state=state,
+                       error=error, force=True)
+        finally:
+            self._pool.shutdown(wait=True)
+            shutil.rmtree(self._staging, ignore_errors=True)
+
+    # -- background writer -----------------------------------------------------------------
+
+    def _submit(self, fn, *a: Any, force: bool = False) -> None:
+        if not force and len(self._pending) >= self._MAX_PENDING:
+            return
+        self._pending.append(self._pool.submit(self._guard, fn, *a))
+
+    def _reap(self) -> None:
+        self._pending = [f for f in self._pending if not f.done()]
+
+    def _guard(self, fn, *a: Any) -> None:
+        try:
+            fn(*a)
+        except Exception as exc:  # Drive hiccups must never kill training
+            if not self._warned:
+                print(f"[monitor] write to {self.out_dir} failed ({type(exc).__name__}: {exc}); will retry")
+                self._warned = True
+
+    def _rewrite_csv(self, header: list[str], rows: list[dict[str, str]]) -> None:
+        buf = io.StringIO()
+        w = csv.DictWriter(buf, fieldnames=header, extrasaction="ignore", restval="", lineterminator="\n")
+        w.writeheader()
+        w.writerows(rows)
+        _atomic_write_bytes(self.csv_path, buf.getvalue().encode("utf-8"))
+        self._csv_header = list(header)
+
+    def _write_csv_rows(self, rows: list[dict[str, str]]) -> None:
+        try:
+            header = self._csv_header if (self._csv_header and self.csv_path.exists()) else None
+            base = header or list(_CSV_LEAD_COLS)
+            extra: list[str] = []
+            for r in rows:
+                for k in r:
+                    if k not in base and k not in extra:
+                        extra.append(k)
+            if header is not None and not extra:
+                with open(self.csv_path, "a", newline="", encoding="utf-8") as f:
+                    csv.DictWriter(
+                        f, fieldnames=header, extrasaction="ignore", restval="", lineterminator="\n"
+                    ).writerows(rows)
+                return
+            # New file or new metric columns appeared: rewrite once with the widened header
+            old: list[dict[str, str]] = []
+            if header is not None:
+                with open(self.csv_path, "r", newline="", encoding="utf-8") as f:
+                    old = list(csv.DictReader(f))
+            self._rewrite_csv(base + extra, old + rows)
         except Exception:
-            return None
+            with self._lock:  # re-queue so the next flush retries these rows
+                self._rows = rows + self._rows
+            raise
+
+    def _write_status(self, status: dict[str, Any]) -> None:
+        _atomic_write_bytes(self.status_path, json.dumps(status, indent=2).encode("utf-8"))
+
+    def _write_curve(self, train_hist: list[tuple[int, float]], val_hist: list[tuple[int, dict[str, float]]]) -> None:
+        _atomic_write_bytes(self.curve_path, render_loss_curve_png(train_hist, val_hist))
+
+    def _copy_preview(self, src: Path, dst: Path) -> None:
+        _atomic_write_bytes(dst, src.read_bytes())
 
 
 # ---------------------------------------------------------------------------
@@ -376,6 +906,19 @@ def _collate_twin_mappings(mappings: Sequence[Tensor], j_s_max: int) -> Tensor:
 
 
 def train(args: argparse.Namespace) -> dict[str, Any]:
+    ctx: dict[str, Any] = {}
+    try:
+        return _train(args, ctx)
+    except BaseException as exc:
+        monitor: RunMonitor | None = ctx.get("monitor")
+        if monitor is not None:
+            state = "interrupted" if isinstance(exc, KeyboardInterrupt) else "crashed"
+            with contextlib.suppress(Exception):
+                monitor.close(state=state, error=f"{type(exc).__name__}: {exc}")
+        raise
+
+
+def _train(args: argparse.Namespace, ctx: dict[str, Any]) -> dict[str, Any]:
     torch.manual_seed(args.seed)
     random.seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -466,6 +1009,18 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             )
         except Exception as exc:
             print(f"W&B unavailable ({exc}); continuing with local logging only.")
+
+    monitor = RunMonitor(
+        out_dir,
+        total_steps=args.steps,
+        start_step=start_step,
+        every=args.monitor_every,
+        run_info={"config": args.config, "gpu": gpu_name, "run_name": args.run_name or out_dir.name},
+    )
+    ctx["monitor"] = monitor
+    if best_val < math.inf:
+        monitor.best_val = best_val
+    render_previews = not args.no_previews
 
     step = start_step
     epoch = 0
@@ -597,6 +1152,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "grad_norm": grad_norm,
                 **{k: float(v.item()) for k, v in metrics.items()},
             }
+            monitor.observe(step, last_metrics)
 
             if step == 1 or step % args.log_every == 0 or step == args.steps:
                 twin_str = f" twin={last_metrics.get('loss_twin_total', 0.0):.4f}" if use_twin else ""
@@ -610,18 +1166,20 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
 
             # Periodic zero-shot held-out skeleton validation
             if step % args.val_every == 0 or step == args.steps:
-                preview_path = out_dir / "previews" / f"val_step_{step:06d}.gif" if args.render_previews else None
-                last_val_metrics = evaluate_zero_shot_val(
-                    model=ema.ema,
-                    val_clips=val_clips,
-                    aug_cfg=aug_cfg,
-                    device=device,
-                    eval_T=min(16, args.temporal_max_T),
-                    autopose_steps=6,
-                    inbetween_steps=args.val_heun_steps,
-                    preview_out=preview_path,
-                    seed=args.seed,
-                )
+                # Previews render to local disk first; the monitor copies them to <out>/previews in the background
+                preview_path = monitor.staging_preview_path(step) if render_previews else None
+                with monitor.paused():
+                    last_val_metrics = evaluate_zero_shot_val(
+                        model=ema.ema,
+                        val_clips=val_clips,
+                        aug_cfg=aug_cfg,
+                        device=device,
+                        eval_T=min(16, args.temporal_max_T),
+                        autopose_steps=6,
+                        inbetween_steps=args.val_heun_steps,
+                        preview_out=preview_path,
+                        seed=args.seed,
+                    )
                 print(
                     f"  [VAL step {step:6d}] "
                     f"inbetween_fk={last_val_metrics['inbetween_fk_mpjpe']:.4f} ({last_val_metrics['inbetween_fk_mpjpe_mm']:.1f}mm) | "
@@ -641,17 +1199,23 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 val_score = last_val_metrics["inbetween_fk_mpjpe"] + last_val_metrics["autopose_fk_mpjpe"]
                 if val_score < best_val:
                     best_val = val_score
-                    save_train_checkpoint(
-                        out_dir, "best_val.pt", step, model, ema, optimizer, scheduler, best_val,
-                        {**last_metrics, **last_val_metrics},
-                    )
+                    with monitor.paused():
+                        save_train_checkpoint(
+                            out_dir, "best_val.pt", step, model, ema, optimizer, scheduler, best_val,
+                            {**last_metrics, **last_val_metrics},
+                        )
+                monitor.record_val(step, last_val_metrics, preview_local=preview_path)
+                monitor.flush(step, best_val=best_val, plot=True)
                 model.train()
+            elif monitor.should_flush(step):
+                monitor.flush(step, best_val=best_val)
 
             # Atomic latest.pt checkpoint every 20 minutes (per AGENTS.md Hard Rule #3)
             if (time.monotonic() - last_save_time) >= args.save_interval_min * 60.0:
-                save_train_checkpoint(
-                    out_dir, "latest.pt", step, model, ema, optimizer, scheduler, best_val, last_metrics
-                )
+                with monitor.paused():
+                    save_train_checkpoint(
+                        out_dir, "latest.pt", step, model, ema, optimizer, scheduler, best_val, last_metrics
+                    )
                 last_save_time = time.monotonic()
 
     # Final atomic save
@@ -661,6 +1225,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     )
     if wandb_run is not None:
         wandb_run.finish()
+    monitor.close(step, best_val=best_val, state="finished")
 
     summary = {"step": step, "best_val": best_val, "train": last_metrics, "val": last_val_metrics}
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
@@ -692,7 +1257,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--compile", action="store_true", help="Enable torch.compile on CUDA.")
     p.add_argument("--no-aug", action="store_true", help="Disable online topology augmentations.")
     p.add_argument("--no-wandb", action="store_true", help="Disable W&B logging.")
-    p.add_argument("--render-previews", action="store_true", help="Render 3D stick-figure preview GIFs on val.")
+    p.add_argument(
+        "--render-previews", action="store_true",
+        help="(Kept for compatibility; previews are now on by default, see --no-previews.)",
+    )
+    p.add_argument(
+        "--no-previews", action="store_true",
+        help="Disable held-out 3D stick-figure preview GIFs (<out>/previews/step_<N>.gif) at validation.",
+    )
+    p.add_argument(
+        "--monitor-every", type=int, default=100,
+        help="Steps between metrics.csv/status.json writes to --out (also written at every validation).",
+    )
     p.add_argument("--wandb-project", type=str, default="neural-anim")
     p.add_argument("--run-name", type=str, default=None)
     p.add_argument("--seed", type=int, default=42)

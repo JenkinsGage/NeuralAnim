@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import csv
+import json
+import math
+import struct
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 
@@ -11,7 +16,7 @@ from src.fk import forward_kinematics_rotmat, rotmat_to_rot6d
 from src.infer import AutoPoserEngine, InBetweenerEngine, damped_least_squares_ik
 from src.model import ModelConfig, RigFlowTransformer
 from src.rig_io import build_rig_topology, canonical_6d_to_local_rot
-from src.train import parse_args, train
+from src.train import encode_gif, parse_args, train
 from tests.test_fk_roundtrip import make_humanoid_rig
 
 SHARDS_DIR = Path("data/shards_sample")
@@ -249,6 +254,7 @@ def test_local_train_20_steps_resume_auto_and_zero_shot_val(tmp_path: Path) -> N
     for key in ("inbetween_fk_mpjpe", "autopose_pinned_err", "autopose_fk_mpjpe", "bone_len_drift", "contact_acc"):
         assert key in sum1["val"], f"Missing validation metric {key}"
     assert sum1["val"]["bone_len_drift"] < 1e-4
+    _assert_drive_monitor_files(out_dir, expect_step=12)
 
     # Resume automatically from latest.pt to step 20
     args2 = parse_args(
@@ -271,3 +277,95 @@ def test_local_train_20_steps_resume_auto_and_zero_shot_val(tmp_path: Path) -> N
     sum2 = train(args2)
     assert sum2["step"] == 20
     assert torch.isfinite(torch.tensor(sum2["train"]["loss_total"]))
+    _assert_drive_monitor_files(out_dir, expect_step=20)
+
+    # Resume appended to metrics.csv: val rows from both sessions, no duplicate (step, split) rows
+    with open(out_dir / "metrics.csv", newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    keys = [(r["step"], r["split"]) for r in rows]
+    assert len(keys) == len(set(keys)), f"Duplicate metrics.csv rows after resume: {keys}"
+    assert {("12", "val"), ("20", "val")} <= set(keys)
+
+
+def _assert_drive_monitor_files(out_dir: Path, expect_step: int) -> None:
+    """metrics.csv, status.json, previews/step_<N>.gif and loss_curve.png are written into --out."""
+    status = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+    assert status["state"] == "finished"
+    assert status["step"] == expect_step
+    for key in ("total_steps", "steps_per_sec", "eta_hours", "train_loss", "val"):
+        assert key in status, f"status.json missing {key}"
+    assert status["total_steps"] == expect_step and status["eta_hours"] == 0.0
+    assert math.isfinite(status["train_loss"]) and status["steps_per_sec"] > 0
+    assert "inbetween_fk_mpjpe" in status["val"] and status["val_step"] == expect_step
+
+    with open(out_dir / "metrics.csv", newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    splits_at_step = {r["split"] for r in rows if r["step"] == str(expect_step)}
+    assert splits_at_step == {"train", "val"}, f"metrics.csv rows at step {expect_step}: {splits_at_step}"
+    assert all(r["loss_total"] for r in rows if r["split"] == "train")
+
+    gif = out_dir / "previews" / f"step_{expect_step:06d}.gif"
+    assert gif.exists() and gif.read_bytes()[:6] == b"GIF89a", f"Missing/invalid preview {gif}"
+    assert (out_dir / "loss_curve.png").read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+    assert not list(out_dir.rglob("*.tmp")), "Leftover non-atomic temp files in --out"
+
+
+def test_builtin_gif_encoder_roundtrip() -> None:
+    """Dependency-free GIF fallback decodes back to the exact source frames (incl. LZW table resets)."""
+    rng = np.random.default_rng(0)
+    palette = rng.integers(0, 256, size=(40, 3), dtype=np.uint8)
+    frames = [palette[rng.integers(0, 40, size=(96, 128))] for _ in range(3)]
+    frames.append(np.full((96, 128, 3), 22, dtype=np.uint8))
+    decoded = _decode_gif(encode_gif(frames, fps=15))
+    assert len(decoded) == len(frames)
+    for a, b in zip(decoded, frames):
+        assert np.array_equal(a, b)
+
+
+def _decode_gif(data: bytes) -> list[np.ndarray]:
+    """Minimal reference GIF decoder (global palette, full-frame images) for verifying encode_gif."""
+    W, H, packed = struct.unpack("<HHB", data[6:11])
+    n_pal = 2 ** ((packed & 7) + 1)
+    pal = np.frombuffer(data[13 : 13 + 3 * n_pal], dtype=np.uint8).reshape(n_pal, 3)
+    i, frames = 13 + 3 * n_pal, []
+    while data[i] != 0x3B:
+        if data[i] == 0x21:  # extension: skip sub-blocks
+            i += 2
+            while data[i]:
+                i += data[i] + 1
+            i += 1
+            continue
+        assert data[i] == 0x2C
+        i += 10
+        mcs = data[i]
+        i += 1
+        blob = bytearray()
+        while data[i]:
+            blob += data[i + 1 : i + 1 + data[i]]
+            i += data[i] + 1
+        i += 1
+        clear, eoi = 1 << mcs, (1 << mcs) + 1
+        bits = int.from_bytes(bytes(blob), "little")
+        pos, size, table, prev, out = 0, mcs + 1, None, None, []
+        while True:
+            code = (bits >> pos) & ((1 << size) - 1)
+            pos += size
+            if code == clear:
+                table = [bytes([c]) for c in range(clear)] + [b"", b""]
+                size, prev = mcs + 1, None
+                continue
+            if code == eoi:
+                break
+            if prev is None:
+                entry = table[code]
+            else:
+                entry = table[code] if code < len(table) else prev + prev[:1]
+                if len(table) < 4096:
+                    table.append(prev + entry[:1])
+            out.append(entry)
+            prev = entry
+            if len(table) == (1 << size) and size < 12:
+                size += 1
+        idx = np.frombuffer(b"".join(out), dtype=np.uint8)[: W * H]
+        frames.append(pal[idx].reshape(H, W, 3))
+    return frames
