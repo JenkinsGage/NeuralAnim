@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -339,7 +340,8 @@ class KinematicChainSidePath(nn.Module):
 
         bm = broadcast_mat.to(dtype=chain_latent.dtype).unsqueeze(1)
         j_out = self.out_proj(torch.matmul(bm, chain_latent))
-        return x + torch.tanh(self.gate).view(1, 1, 1, -1) * j_out, chain_latent
+        gate = torch.tanh(self.gate).to(dtype=j_out.dtype).view(1, 1, 1, -1)
+        return x + gate * j_out, chain_latent
 
 
 class RigFlowBlock(nn.Module):
@@ -473,10 +475,23 @@ class RigFlowTransformer(nn.Module):
         nn.init.zeros_(self.out_proj.weight)
         nn.init.zeros_(self.out_proj.bias)
         self.grad_checkpoint: bool = False
+        self._blocks_compiled: bool = False
 
     def set_grad_checkpointing(self, enabled: bool = True) -> None:
         """Enable or disable activation checkpointing across Transformer blocks."""
         self.grad_checkpoint = bool(enabled)
+
+    def compile_blocks(self, **compile_kwargs: Any) -> None:
+        """Compile each RigFlowBlock in-place so activation checkpointing bounds peak VRAM to 1 layer.
+
+        Compiling the outer model around ``torch.utils.checkpoint`` lets TorchInductor merge all
+        layers' recomputations into a single monolithic backward graph that can hoist and hold
+        multiple blocks' activations simultaneously. Compiling per-block preserves identical
+        ``state_dict`` keys and keeps eager autograd's strict 1-block recomputation lifetime.
+        """
+        for blk in self.blocks:
+            blk.compile(**compile_kwargs)
+        self._blocks_compiled = True
 
     def num_parameters(self, trainable_only: bool = True) -> int:
         return sum(p.numel() for p in self.parameters() if (p.requires_grad or not trainable_only))
@@ -570,6 +585,9 @@ class RigFlowTransformer(nn.Module):
         B, T, J, _ = x_tau.shape
 
         if static_ctx is None:
+            eff_max_chains = (
+                max_chains if max_chains is not None else (J if self._blocks_compiled else None)
+            )
             static_ctx = self.precompute_static_context(
                 rest_feat=c[:, 0, :, COND_REST_SLICE].contiguous(),
                 d_geo=d_geo,
@@ -578,7 +596,7 @@ class RigFlowTransformer(nn.Module):
                 chain_ids=chain_ids,
                 joint_mask=joint_mask,
                 joint_role_ids=joint_role_ids,
-                max_chains=max_chains,
+                max_chains=eff_max_chains,
             )
 
         # Global AdaLN-Zero conditioning: c_global = e_tau + e_rig + e_rig_tag + e_anim_tag (+ e_root_vel)
@@ -705,6 +723,9 @@ class RigFlowTransformer(nn.Module):
         dtype = c.dtype
 
         if static_ctx is None:
+            eff_max_chains = (
+                max_chains if max_chains is not None else (J if self._blocks_compiled else None)
+            )
             static_ctx = self.precompute_static_context(
                 rest_feat=c[:, 0, :, COND_REST_SLICE].contiguous(),
                 d_geo=d_geo,
@@ -713,7 +734,7 @@ class RigFlowTransformer(nn.Module):
                 chain_ids=chain_ids,
                 joint_mask=joint_mask,
                 joint_role_ids=joint_role_ids,
-                max_chains=max_chains,
+                max_chains=eff_max_chains,
             )
 
         eps_0 = (
@@ -796,6 +817,9 @@ class RigFlowTransformer(nn.Module):
         dtype = c.dtype
 
         if static_ctx is None:
+            eff_max_chains = (
+                max_chains if max_chains is not None else (J if self._blocks_compiled else None)
+            )
             static_ctx = self.precompute_static_context(
                 rest_feat=c[:, 0, :, COND_REST_SLICE].contiguous(),
                 d_geo=d_geo,
@@ -804,7 +828,7 @@ class RigFlowTransformer(nn.Module):
                 chain_ids=chain_ids,
                 joint_mask=joint_mask,
                 joint_role_ids=joint_role_ids,
-                max_chains=max_chains,
+                max_chains=eff_max_chains,
             )
 
         eps_0 = (

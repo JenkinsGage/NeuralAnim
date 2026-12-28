@@ -587,3 +587,72 @@ def test_dataloader_workers_and_grad_accum_twin_rate(tmp_path: Path) -> None:
     summary = train(args)
     assert summary["step"] == 4
     assert math.isfinite(summary["train"]["loss_total"])
+
+
+def test_per_block_compile_grad_checkpoint_parity_and_vram() -> None:
+    """Verify compile_blocks() + grad_checkpoint=True keeps state_dict keys, grad parity, and low VRAM."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    cfg = ModelConfig.from_preset("full_a100")
+
+    torch.manual_seed(42)
+    m_eager = RigFlowTransformer(cfg).to(device).train()
+    m_eager.set_grad_checkpointing(True)
+    orig_keys = list(m_eager.state_dict().keys())
+
+    m_comp = RigFlowTransformer(cfg).to(device).train()
+    m_comp.load_state_dict(m_eager.state_dict())
+    m_comp.set_grad_checkpointing(True)
+    m_comp.compile_blocks(backend="aot_eager_decomp_partition", dynamic=True)
+    assert list(m_comp.state_dict().keys()) == orig_keys
+
+    B, T, J = 4, 16, 32
+    x = torch.randn(B, T, J, 13, device=device)
+    c = torch.randn(B, T, J, 19, device=device)
+    tau = torch.rand(B, device=device)
+    d_geo = torch.rand(B, J, J, device=device)
+    d_euc = torch.rand(B, J, J, device=device)
+    rel = torch.zeros(B, J, J, dtype=torch.long, device=device)
+    chain_ids = torch.arange(J, device=device).clamp(max=7).unsqueeze(0).expand(B, J).contiguous()
+    jmask = torch.ones(B, J, dtype=torch.bool, device=device)
+
+    amp_enabled = device.type == "cuda"
+    with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
+        v1, cl1 = m_eager(x, c, tau, d_geo, d_euc, rel, chain_ids, jmask, max_chains=J, return_chain_latents=True)
+        l1 = v1.float().pow(2).mean() + cl1.float().pow(2).mean()
+    l1.backward()
+
+    with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
+        v2, cl2 = m_comp(x, c, tau, d_geo, d_euc, rel, chain_ids, jmask, return_chain_latents=True)
+        l2 = v2.float().pow(2).mean() + cl2.float().pow(2).mean()
+    l2.backward()
+
+    assert (v1 - v2).abs().max().item() < 1e-2
+    max_gdiff = max(
+        (p1.grad - p2.grad).abs().max().item()
+        for p1, p2 in zip(m_eager.parameters(), m_comp.parameters())
+        if p1.grad is not None and p2.grad is not None
+    )
+    assert max_gdiff < 1e-2
+
+    if device.type == "cuda":
+        del m_eager, v1, cl1, l1, v2, cl2, l2
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        m_comp.zero_grad(set_to_none=True)
+        # Worst-case L4 chunk (B=16, T=41, J=64) -> must stay well under 4 GiB (so B=32 stays ~6 GiB on 22.5 GiB L4)
+        B2, T2, J2 = 16, 41, 64
+        x2 = torch.randn(B2, T2, J2, 13, device=device)
+        c2 = torch.randn(B2, T2, J2, 19, device=device)
+        tau2 = torch.rand(B2, device=device)
+        d_geo2 = torch.rand(B2, J2, J2, device=device)
+        d_euc2 = torch.rand(B2, J2, J2, device=device)
+        rel2 = torch.zeros(B2, J2, J2, dtype=torch.long, device=device)
+        chain_ids2 = torch.arange(J2, device=device).clamp(max=15).unsqueeze(0).expand(B2, J2).contiguous()
+        jmask2 = torch.ones(B2, J2, dtype=torch.bool, device=device)
+        with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
+            out2 = m_comp(x2, c2, tau2, d_geo2, d_euc2, rel2, chain_ids2, jmask2)
+            loss2 = out2.float().pow(2).mean()
+        loss2.backward()
+        peak_gib = torch.cuda.max_memory_allocated() / (1024**3)
+        assert peak_gib < 4.0, f"Per-block compiled full_a100 B=16 T=41 J=64 peaked at {peak_gib:.2f} GiB"
+

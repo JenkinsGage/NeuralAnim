@@ -1145,8 +1145,14 @@ def _train(args: argparse.Namespace, ctx: dict[str, Any]) -> dict[str, Any]:
             compile_backend = "inductor"
         except ImportError:
             compile_backend = "aot_eager"
-        # Use dynamic=True (default mode, NEVER reduce-overhead CUDA Graphs for variable (T, J))
-        model = torch.compile(model, backend=compile_backend, dynamic=True)  # type: ignore[assignment]
+        # Use dynamic=True (default mode, NEVER reduce-overhead CUDA Graphs for variable (T, J)).
+        # When activation checkpointing is enabled, compile per-block so Inductor cannot merge all
+        # layers' recomputations into one monolithic backward graph (which spikes peak VRAM to OOM).
+        if use_grad_ckpt:
+            model.compile_blocks(backend=compile_backend, dynamic=True)
+            compile_backend = f"{compile_backend}(per-block)"
+        else:
+            model = torch.compile(model, backend=compile_backend, dynamic=True)  # type: ignore[assignment]
 
     print(
         f"RigFlowTransformer params: {model.num_parameters():,} ({model.num_parameters() / 1e6:.2f}M) | "
