@@ -371,13 +371,16 @@ class RigFlowBlock(nn.Module):
         )
         nn.init.zeros_(self.adaLN[1].weight)
         nn.init.zeros_(self.adaLN[1].bias)
+        self.grad_checkpoint: bool = False
 
-    def forward(
+    def _forward_core(
         self,
         x: Tensor,
         cond: Tensor,
         spatial_bias: Tensor,
-        chain_tensors: tuple[Tensor, Tensor, Tensor] | None,
+        pool_w: Tensor | None,
+        bcast_m: Tensor | None,
+        c_bias: Tensor | None,
     ) -> tuple[Tensor, Tensor | None]:
         # cond: (B, 1, D) when T==1 or (B, T, D) when T>1 -> modulations broadcast over (B, 1|T, 1, D)
         mod = self.adaLN(cond).unsqueeze(2)
@@ -393,8 +396,12 @@ class RigFlowBlock(nn.Module):
 
         # 2. Even-layer Kinematic-Chain Pooling side-path
         chain_latent: Tensor | None = None
-        if self.chain_sidepath is not None and chain_tensors is not None:
-            pool_w, bcast_m, c_bias = chain_tensors
+        if (
+            self.chain_sidepath is not None
+            and pool_w is not None
+            and bcast_m is not None
+            and c_bias is not None
+        ):
             x, chain_latent = self.chain_sidepath(x, pool_w, bcast_m, c_bias)
 
         # 3. Dual-speed Temporal Attention — bypassed cleanly when T == 1
@@ -406,6 +413,56 @@ class RigFlowBlock(nn.Module):
         h_f = _modulate(self.norm_ffn(x), shift_f, scale_f)
         x = x + gate_f * self.ffn(h_f)
         return x, chain_latent
+
+    def _forward_chain(
+        self,
+        x: Tensor,
+        cond: Tensor,
+        spatial_bias: Tensor,
+        pool_w: Tensor,
+        bcast_m: Tensor,
+        c_bias: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        out_h, out_c = self._forward_core(x, cond, spatial_bias, pool_w, bcast_m, c_bias)
+        assert out_c is not None
+        return out_h, out_c
+
+    def _forward_plain(self, x: Tensor, cond: Tensor, spatial_bias: Tensor) -> Tensor:
+        out_h, _ = self._forward_core(x, cond, spatial_bias, None, None, None)
+        return out_h
+
+    def forward(
+        self,
+        x: Tensor,
+        cond: Tensor,
+        spatial_bias: Tensor,
+        chain_tensors: tuple[Tensor, Tensor, Tensor] | None,
+    ) -> tuple[Tensor, Tensor | None]:
+        use_ckpt = self.grad_checkpoint and self.training and torch.is_grad_enabled()
+        if self.chain_sidepath is not None and chain_tensors is not None:
+            pool_w, bcast_m, c_bias = chain_tensors
+            if use_ckpt:
+                return _torch_checkpoint(
+                    self._forward_chain,
+                    x,
+                    cond,
+                    spatial_bias,
+                    pool_w,
+                    bcast_m,
+                    c_bias,
+                    use_reentrant=False,
+                )
+            return self._forward_chain(x, cond, spatial_bias, pool_w, bcast_m, c_bias)
+        if use_ckpt:
+            out_h = _torch_checkpoint(
+                self._forward_plain,
+                x,
+                cond,
+                spatial_bias,
+                use_reentrant=False,
+            )
+            return out_h, None
+        return self._forward_plain(x, cond, spatial_bias), None
 
 
 class RigFlowTransformer(nn.Module):
@@ -479,15 +536,21 @@ class RigFlowTransformer(nn.Module):
 
     def set_grad_checkpointing(self, enabled: bool = True) -> None:
         """Enable or disable activation checkpointing across Transformer blocks."""
-        self.grad_checkpoint = bool(enabled)
+        flag = bool(enabled)
+        self.grad_checkpoint = flag
+        for blk in self.blocks:
+            blk.grad_checkpoint = flag
 
     def compile_blocks(self, **compile_kwargs: Any) -> None:
-        """Compile each RigFlowBlock in-place so activation checkpointing bounds peak VRAM to 1 layer.
+        """Compile each RigFlowBlock in-place outside its internal activation checkpoint.
 
-        Compiling the outer model around ``torch.utils.checkpoint`` lets TorchInductor merge all
-        layers' recomputations into a single monolithic backward graph that can hoist and hold
-        multiple blocks' activations simultaneously. Compiling per-block preserves identical
-        ``state_dict`` keys and keeps eager autograd's strict 1-block recomputation lifetime.
+        Applying ``torch.compile`` per-block around each block's internal ``checkpoint`` call
+        (the PyTorch/TorchTitan pattern) gives:
+          1. AOTAutograd-paired forward + recompute backward per block (eliminates runtime
+             ``CheckpointError`` and backward-thread ``num_threads`` recompiles).
+          2. Strict 1-block peak recomputation VRAM (eager autograd frees Block i before Block i-1,
+             unlike whole-model compile which can hoist all 8 blocks' recomputations simultaneously).
+          3. Identical ``state_dict`` keys and ~8x faster compilation.
         """
         for blk in self.blocks:
             blk.compile(**compile_kwargs)
@@ -628,54 +691,9 @@ class RigFlowTransformer(nn.Module):
         h = self.in_proj(torch.cat([x_tau, c.to(dtype=x_tau.dtype), role_exp], dim=-1))
 
         chain_latents_list: list[Tensor] = []
-        use_ckpt = self.grad_checkpoint and self.training and torch.is_grad_enabled()
-        pool_w, bcast_m, c_bias = static_ctx.chain_tensors
         for blk in self.blocks:
-            if use_ckpt:
-                if blk.chain_sidepath is not None:
-                    def _run_chain(
-                        _h: Tensor,
-                        _cond: Tensor,
-                        _sb: Tensor,
-                        _pw: Tensor,
-                        _bm: Tensor,
-                        _cb: Tensor,
-                        _blk: RigFlowBlock = blk,
-                    ) -> tuple[Tensor, Tensor]:
-                        out_h, out_c = _blk(_h, _cond, _sb, (_pw, _bm, _cb))
-                        assert out_c is not None
-                        return out_h, out_c
-
-                    h, c_lat = _torch_checkpoint(
-                        _run_chain,
-                        h,
-                        cond,
-                        static_ctx.spatial_bias,
-                        pool_w,
-                        bcast_m,
-                        c_bias,
-                        use_reentrant=False,
-                    )
-                else:
-                    def _run_plain(
-                        _h: Tensor,
-                        _cond: Tensor,
-                        _sb: Tensor,
-                        _blk: RigFlowBlock = blk,
-                    ) -> Tensor:
-                        out_h, _ = _blk(_h, _cond, _sb, None)
-                        return out_h
-
-                    h = _torch_checkpoint(
-                        _run_plain,
-                        h,
-                        cond,
-                        static_ctx.spatial_bias,
-                        use_reentrant=False,
-                    )
-                    c_lat = None
-            else:
-                h, c_lat = blk(h, cond, static_ctx.spatial_bias, static_ctx.chain_tensors)
+            ct = static_ctx.chain_tensors if blk.chain_sidepath is not None else None
+            h, c_lat = blk(h, cond, static_ctx.spatial_bias, ct)
             if return_chain_latents and c_lat is not None:
                 chain_latents_list.append(c_lat)
 

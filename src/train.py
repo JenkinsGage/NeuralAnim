@@ -1137,8 +1137,11 @@ def _train(args: argparse.Namespace, ctx: dict[str, Any]) -> dict[str, Any]:
     num_workers = max(0, int(args.num_workers))
     compile_backend = "none"
     if args.compile and device.type == "cuda":
-        # Allow all 3 J buckets x 2 T modes x 2 twin modes (<=12 graphs) to stay compiled
-        torch._dynamo.config.cache_size_limit = max(32, int(torch._dynamo.config.cache_size_limit))
+        # Raise BOTH recompile_limit and cache_size_limit (separate knobs in PyTorch 2.6+)
+        # so all shape/block variants stay compiled without ever falling back to eager.
+        if hasattr(torch._dynamo.config, "recompile_limit"):
+            torch._dynamo.config.recompile_limit = max(64, int(torch._dynamo.config.recompile_limit))
+        torch._dynamo.config.cache_size_limit = max(64, int(torch._dynamo.config.cache_size_limit))
         try:
             import triton  # type: ignore[import-not-found]  # noqa: F401
 
