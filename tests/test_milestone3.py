@@ -656,3 +656,183 @@ def test_per_block_compile_grad_checkpoint_parity_and_vram() -> None:
         peak_gib = torch.cuda.max_memory_allocated() / (1024**3)
         assert peak_gib < 4.0, f"Per-block compiled full_a100 B=16 T=41 J=64 peaked at {peak_gib:.2f} GiB"
 
+
+@pytest.mark.skipif(not SHARDS_DIR.exists(), reason="data/shards_sample not present")
+def test_init_from_loads_ema_without_ema_warmup_collapse(tmp_path: Path) -> None:
+    """Verify --init-from loads EMA into both model & EMA, disables EMA warmup, saves val ckpts & accel."""
+    from src.train import ModelEMA
+
+    cfg = ModelConfig.from_preset("pilot_l4")
+    m_raw = RigFlowTransformer(cfg)
+    ema_src = ModelEMA(m_raw, decay=0.999)
+    with torch.no_grad():
+        m_raw.out_proj.bias.fill_(-0.50)
+        ema_src.ema.out_proj.bias.fill_(0.75)
+
+    src_ckpt = tmp_path / "source_74k.pt"
+    torch.save(
+        {
+            "step": 74000,
+            "best_val": 0.05,
+            "cfg": cfg.__dict__,
+            "model": m_raw.state_dict(),
+            "ema": ema_src.state_dict(),
+        },
+        src_ckpt,
+    )
+
+    # 1. Direct unit check on ModelEMA(warmup=False) vs ModelEMA(warmup=True)
+    m_a = RigFlowTransformer(cfg)
+    m_b = RigFlowTransformer(cfg)
+    with torch.no_grad():
+        m_a.out_proj.bias.fill_(1.0)
+        m_b.out_proj.bias.fill_(1.0)
+    ema_no_warmup = ModelEMA(m_a, decay=0.998, warmup=False)
+    ema_warmup = ModelEMA(m_b, decay=0.998, warmup=True)
+    with torch.no_grad():
+        m_a.out_proj.bias.fill_(0.0)
+        m_b.out_proj.bias.fill_(0.0)
+    ema_no_warmup.update(m_a, step=1)
+    ema_warmup.update(m_b, step=1)
+    # Without warmup: 0.998 * 1.0 + 0.002 * 0.0 = 0.998
+    assert torch.allclose(ema_no_warmup.ema.out_proj.bias, torch.full_like(m_a.out_proj.bias, 0.998), atol=1e-6)
+    # With warmup: (2/11) * 1.0 + (9/11) * 0.0 ≈ 0.1818 (would erase pretrained weights!)
+    assert float(ema_warmup.ema.out_proj.bias.mean().item()) < 0.20
+
+    # 2. End-to-end --init-from run (also verifies --save-val-checkpoints, --val-step-zero, inbetween_accel)
+    out_dir = tmp_path / "polish_run"
+    args = parse_args(
+        [
+            "--data", str(SHARDS_DIR),
+            "--out", str(out_dir),
+            "--config", "pilot_l4",
+            "--init-from", str(src_ckpt),
+            "--steps", "2",
+            "--batch-size", "4",
+            "--num-workers", "0",
+            "--lr", "1e-3",
+            "--warmup-steps", "1",
+            "--ema-decay", "0.998",
+            "--grad-clip", "1.0",
+            "--spike-grad-thresh", "0",
+            "--temporal-min-T", "8",
+            "--temporal-max-T", "12",
+            "--val-every", "2",
+            "--val-heun-steps", "4",
+            "--val-step-zero",
+            "--save-val-checkpoints",
+            "--log-every", "1",
+            "--no-wandb",
+            "--resume", "none",
+        ]
+    )
+    summary = train(args)
+    assert summary["step"] == 2
+    assert (out_dir / "step_000002.pt").exists()
+    assert (out_dir / "previews" / "step_000000.gif").exists()
+    assert (out_dir / "previews" / "step_000002.gif").exists()
+    assert "inbetween_accel" in summary["val"]
+    assert "inbetween_accel_mm" in summary["val"]
+    assert "inbetween_accel_ratio" in summary["val"]
+
+    latest = torch.load(out_dir / "latest.pt", map_location="cpu", weights_only=False)
+    assert latest["ema"]["warmup"] is False
+    assert abs(float(latest["ema"]["decay"]) - 0.998) < 1e-9
+    # Both model and EMA must have initialized from EMA's 0.75 (NOT raw model's -0.50), and EMA did NOT collapse
+    ema_bias = float(latest["ema"]["state_dict"]["out_proj.bias"].mean().item())
+    model_bias = float(latest["model"]["out_proj.bias"].mean().item())
+    assert abs(ema_bias - 0.75) < 0.01, f"EMA drifted unexpectedly from 0.75 -> {ema_bias}"
+    assert abs(model_bias - 0.75) < 0.05, f"Model did not initialize from EMA 0.75 (got {model_bias})"
+
+    # 3. Verify fallback to 'model' when source checkpoint has no 'ema' key
+    src_no_ema = tmp_path / "source_model_only.pt"
+    torch.save({"step": 100, "cfg": cfg.__dict__, "model": m_raw.state_dict()}, src_no_ema)
+    out_dir2 = tmp_path / "polish_fallback"
+    args2 = parse_args(
+        [
+            "--data", str(SHARDS_DIR),
+            "--out", str(out_dir2),
+            "--config", "pilot_l4",
+            "--init-from", str(src_no_ema),
+            "--steps", "1",
+            "--batch-size", "4",
+            "--num-workers", "0",
+            "--lr", "1e-5",
+            "--ema-decay", "0.998",
+            "--spike-grad-thresh", "0",
+            "--temporal-min-T", "8",
+            "--temporal-max-T", "12",
+            "--val-every", "1",
+            "--val-heun-steps", "4",
+            "--no-wandb",
+            "--no-previews",
+            "--resume", "none",
+        ]
+    )
+    train(args2)
+    latest2 = torch.load(out_dir2 / "latest.pt", map_location="cpu", weights_only=False)
+    assert abs(float(latest2["ema"]["state_dict"]["out_proj.bias"].mean().item()) - (-0.50)) < 0.01
+
+
+@pytest.mark.skipif(not SHARDS_DIR.exists(), reason="data/shards_sample not present")
+def test_spike_grad_thresh_skips_opt_and_ema_and_logs_jsonl(tmp_path: Path) -> None:
+    """Verify --spike-grad-thresh skips both optimizer.step() and ema.update() and logs skipped_spikes.jsonl."""
+    from src.train import ModelEMA
+
+    cfg = ModelConfig.from_preset("pilot_l4")
+    m_src = RigFlowTransformer(cfg)
+    ema_src = ModelEMA(m_src, decay=0.998, warmup=False)
+    src_ckpt = tmp_path / "src_for_spike.pt"
+    torch.save(
+        {"step": 5000, "cfg": cfg.__dict__, "model": m_src.state_dict(), "ema": ema_src.state_dict()},
+        src_ckpt,
+    )
+
+    out_dir = tmp_path / "spike_run"
+    args = parse_args(
+        [
+            "--data", str(SHARDS_DIR),
+            "--out", str(out_dir),
+            "--config", "pilot_l4",
+            "--init-from", str(src_ckpt),
+            "--steps", "3",
+            "--batch-size", "4",
+            "--num-workers", "0",
+            "--lr", "1e-3",
+            "--ema-decay", "0.998",
+            "--grad-clip", "1.0",
+            "--spike-grad-thresh", "1e-6",
+            "--temporal-min-T", "8",
+            "--temporal-max-T", "12",
+            "--val-every", "3",
+            "--val-heun-steps", "4",
+            "--no-wandb",
+            "--no-previews",
+            "--resume", "none",
+        ]
+    )
+    summary = train(args)
+    assert summary["skipped_spikes"] == 3
+
+    # Verify BOTH model weights and EMA weights stayed bit-for-bit identical (zero updates applied!)
+    latest = torch.load(out_dir / "latest.pt", map_location="cpu", weights_only=False)
+    src_sd = m_src.state_dict()
+    for k, v in src_sd.items():
+        assert torch.equal(latest["model"][k], v), f"Model weight {k} mutated despite spike skip!"
+        assert torch.equal(latest["ema"]["state_dict"][k], v), f"EMA weight {k} mutated despite spike skip!"
+
+    # Verify skipped_spikes.jsonl schema
+    spikes_file = out_dir / "skipped_spikes.jsonl"
+    assert spikes_file.exists()
+    lines = [json.loads(line) for line in spikes_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(lines) == 3
+    for i, rec in enumerate(lines, start=1):
+        assert rec["step"] == i
+        assert rec["T"] >= 1
+        assert isinstance(rec["grad_norm"], float) and rec["grad_norm"] > 1e-6
+        assert "loss_v_rot" in rec["losses"] and "loss_v_vel" in rec["losses"]
+        assert "loss_fk_vel" in rec["losses"] and "loss_fk_accel" in rec["losses"]
+        assert isinstance(rec["clips"], list) and len(rec["clips"]) > 0
+        assert "clip_id" in rec["clips"][0] and "skeleton_id" in rec["clips"][0]
+
+

@@ -85,16 +85,17 @@ from src.rig_io import canonical_6d_to_local_rot
 class ModelEMA:
     """Maintains an FP32 exponential moving average of model weights."""
 
-    def __init__(self, model: RigFlowTransformer, decay: float = 0.999) -> None:
-        self.decay = decay
+    def __init__(self, model: RigFlowTransformer, decay: float = 0.999, warmup: bool = True) -> None:
+        self.decay = float(decay)
+        self.warmup = bool(warmup)
         self.ema = copy.deepcopy(model).eval()
         for p in self.ema.parameters():
             p.requires_grad_(False)
 
     @torch.no_grad()
     def update(self, model: RigFlowTransformer, step: int) -> None:
-        # Warm up EMA decay early in training so early checkpoints reflect learned weights
-        eff_decay = min(self.decay, (1.0 + step) / (10.0 + step))
+        # Warm up EMA decay early only when training from scratch; disabled for --init-from fine-tuning
+        eff_decay = min(self.decay, (1.0 + step) / (10.0 + step)) if self.warmup else self.decay
         src_sd = model.state_dict()
         for k, v in self.ema.state_dict().items():
             src_v = src_sd[k].detach()
@@ -104,10 +105,12 @@ class ModelEMA:
                 v.copy_(src_v)
 
     def state_dict(self) -> dict[str, Any]:
-        return {"decay": self.decay, "state_dict": self.ema.state_dict()}
+        return {"decay": self.decay, "warmup": self.warmup, "state_dict": self.ema.state_dict()}
 
     def load_state_dict(self, payload: dict[str, Any]) -> None:
         self.decay = float(payload.get("decay", self.decay))
+        if "warmup" in payload:
+            self.warmup = bool(payload["warmup"])
         self.ema.load_state_dict(payload["state_dict"])
 
 
@@ -851,6 +854,21 @@ def evaluate_zero_shot_val(
         ((ib_err * child_seq.unsqueeze(1)).sum() / (child_seq.sum() * eval_T).clamp(min=1)).item()
     )
 
+    # 2b. Temporal smoothness metric: 2nd-order finite-difference acceleration on in-between FK positions
+    if eval_T >= 3:
+        acc_pred = p_ib[:, 2:] - 2.0 * p_ib[:, 1:-1] + p_ib[:, :-2]
+        acc_gt = b_seq["p_root_gt"][:, 2:] - 2.0 * b_seq["p_root_gt"][:, 1:-1] + b_seq["p_root_gt"][:, :-2]
+        acc_pred_n = torch.linalg.vector_norm(acc_pred, dim=-1)
+        acc_gt_n = torch.linalg.vector_norm(acc_gt, dim=-1)
+        denom_acc = (child_seq.sum() * (eval_T - 2)).clamp(min=1)
+        inbetween_accel = float(((acc_pred_n * child_seq.unsqueeze(1)).sum() / denom_acc).item())
+        inbetween_accel_gt = float(((acc_gt_n * child_seq.unsqueeze(1)).sum() / denom_acc).item())
+        inbetween_accel_ratio = inbetween_accel / max(inbetween_accel_gt, 1e-8)
+    else:
+        inbetween_accel = 0.0
+        inbetween_accel_gt = 0.0
+        inbetween_accel_ratio = 1.0
+
     # 3. Bone-length drift check across FK outputs
     max_bl_drift = 0.0
     for bi in range(len(subset)):
@@ -879,6 +897,10 @@ def evaluate_zero_shot_val(
     return {
         "inbetween_fk_mpjpe": inbetween_fk_mpjpe,
         "inbetween_fk_mpjpe_mm": inbetween_fk_mpjpe * 2400.0,
+        "inbetween_accel": inbetween_accel,
+        "inbetween_accel_mm": inbetween_accel * 2400.0,
+        "inbetween_accel_gt_mm": inbetween_accel_gt * 2400.0,
+        "inbetween_accel_ratio": inbetween_accel_ratio,
         "autopose_pinned_err": autopose_pinned_err,
         "autopose_pinned_err_mm": autopose_pinned_err * 2400.0,
         "autopose_fk_mpjpe": autopose_fk_mpjpe,
@@ -1032,6 +1054,18 @@ class _RigMicroBatchDataset(Dataset):
         max_j_in_batch = max(self.clips[idx].num_joints for idx in clip_idxs)
         is_heavy = (target_T >= 48) or (max_j_in_batch > 64)
 
+        def _clip_meta(idxs: Sequence[int]) -> list[dict[str, Any]]:
+            return [
+                {
+                    "clip_id": self.clips[i].clip_id,
+                    "skeleton_id": self.clips[i].skeleton_id,
+                    "source": self.clips[i].source,
+                    "num_joints": int(self.clips[i].num_joints),
+                    "num_frames": int(self.clips[i].num_frames),
+                }
+                for i in idxs
+            ]
+
         if use_twin:
             # Cap twin consistency sub-batch to <= B // 2 so paired (S, S') never exceeds normal VRAM.
             twin_idxs = list(clip_idxs[: max(1, len(clip_idxs) // 2)])
@@ -1062,7 +1096,12 @@ class _RigMicroBatchDataset(Dataset):
                         "weight": len(ch) / total_n,
                     }
                 )
-            return {"use_twin": True, "target_T": target_T, "chunks": chunks_out}
+            return {
+                "use_twin": True,
+                "target_T": target_T,
+                "chunks": chunks_out,
+                "clip_meta": _clip_meta(twin_idxs),
+            }
 
         n_chunks = (
             2
@@ -1085,7 +1124,12 @@ class _RigMicroBatchDataset(Dataset):
             ]
             batch = collate_rig_batch(samples, pad_to_bucket=self.pad_to_bucket)
             chunks_out.append({"batch": batch, "weight": len(ch) / total_n})
-        return {"use_twin": False, "target_T": target_T, "chunks": chunks_out}
+        return {
+            "use_twin": False,
+            "target_T": target_T,
+            "chunks": chunks_out,
+            "clip_meta": _clip_meta(clip_idxs),
+        }
 
 
 def _to_device_dict(d: dict[str, Tensor], device: torch.device) -> dict[str, Tensor]:
@@ -1132,7 +1176,8 @@ def _train(args: argparse.Namespace, ctx: dict[str, Any]) -> dict[str, Any]:
     model = RigFlowTransformer(cfg).to(device)
     use_grad_ckpt = True if args.grad_checkpoint else False
     model.set_grad_checkpointing(use_grad_ckpt)
-    ema = ModelEMA(model, decay=args.ema_decay)
+    init_from_path = Path(args.init_from) if args.init_from else None
+    ema = ModelEMA(model, decay=args.ema_decay, warmup=(init_from_path is None))
     grad_accum = max(1, int(args.grad_accum))
     num_workers = max(0, int(args.num_workers))
     compile_backend = "none"
@@ -1232,12 +1277,40 @@ def _train(args: argparse.Namespace, ctx: dict[str, Any]) -> dict[str, Any]:
         raw_model.load_state_dict(ckpt["model"])
         if "ema" in ckpt:
             ema.load_state_dict(ckpt["ema"])
+        if init_from_path is not None:
+            ema.warmup = False
+            ema.decay = float(args.ema_decay)
         optimizer.load_state_dict(ckpt["optimizer"])
         if "scheduler" in ckpt:
             scheduler.load_state_dict(ckpt["scheduler"])
         start_step = int(ckpt["step"])
         best_val = float(ckpt.get("best_val", math.inf))
         print(f"Resumed cleanly from {resume_path} at step {start_step} (best_val={best_val:.5f})")
+    elif init_from_path is not None:
+        if not init_from_path.exists():
+            raise FileNotFoundError(f"--init-from checkpoint not found: {init_from_path}")
+        init_ckpt = torch.load(init_from_path, map_location=device, weights_only=False)
+        ema_payload = init_ckpt.get("ema")
+        if isinstance(ema_payload, dict) and isinstance(ema_payload.get("state_dict"), dict):
+            init_sd = ema_payload["state_dict"]
+            src_kind = "ema"
+        elif isinstance(init_ckpt.get("model"), dict):
+            init_sd = init_ckpt["model"]
+            src_kind = "model"
+        else:
+            raise ValueError(f"--init-from checkpoint {init_from_path} has neither 'ema' nor 'model' weights")
+        # Strip any accidental torch.compile _orig_mod prefix
+        clean_sd = {k.replace("_orig_mod.", ""): v for k, v in init_sd.items()}
+        raw_model = getattr(model, "_orig_mod", model)
+        raw_model.load_state_dict(clean_sd)
+        ema.ema.load_state_dict(clean_sd)
+        ema.warmup = False
+        ema.decay = float(args.ema_decay)
+        src_step = init_ckpt.get("step", "?")
+        print(
+            f"Initialized model + EMA from {init_from_path} "
+            f"(source={src_kind}, source_step={src_step}, ema_warmup=False, ema_decay={ema.decay})"
+        )
 
     # Optional Weights & Biases logging
     wandb_run = None
@@ -1329,9 +1402,12 @@ def _train(args: argparse.Namespace, ctx: dict[str, Any]) -> dict[str, Any]:
                 w_traj=loss_cfg.w_twin_traj,
             )
             loss = 0.5 * (loss_s + loss_t) + loss_twin
-        assert torch.isfinite(loss), f"Non-finite twin loss at step {step + 1}"
+        met_out = {k: float(v.item()) for k, v in {**met_s, **met_twin}.items()}
+        if not torch.isfinite(loss):
+            met_out["__non_finite__"] = 1.0
+            return met_out
         (loss * loss_scale).backward()
-        return {k: float(v.item()) for k, v in {**met_s, **met_twin}.items()}
+        return met_out
 
     def _backward_std_chunk(chunk_payload: dict[str, Any], loss_scale: float) -> dict[str, float]:
         batch = _to_device_dict(chunk_payload["batch"], device)
@@ -1353,9 +1429,98 @@ def _train(args: argparse.Namespace, ctx: dict[str, Any]) -> dict[str, Any]:
                 batch["p_root_gt"], batch["parents"], batch["offsets_canon"], batch["joint_mask"],
                 c=batch["c"],
             )
-        assert torch.isfinite(loss), f"Non-finite loss at step {step + 1}"
+        met_out = {k: float(v.item()) for k, v in metrics.items()}
+        if not torch.isfinite(loss):
+            met_out["__non_finite__"] = 1.0
+            return met_out
         (loss * loss_scale).backward()
-        return {k: float(v.item()) for k, v in metrics.items()}
+        return met_out
+
+    grad_clip = float(args.grad_clip)
+    spike_thresh = float(args.spike_grad_thresh)
+    spikes_path = out_dir / "skipped_spikes.jsonl"
+    skipped_spikes = 0
+
+    def _log_skipped_spike(
+        offending_step: int,
+        target_T_val: int,
+        used_twin: bool,
+        non_finite: bool,
+        grad_norm_val: float,
+        avg_metrics: dict[str, float],
+        clips_meta: list[dict[str, Any]],
+    ) -> None:
+        loss_terms = {
+            k: avg_metrics.get(k)
+            for k in (
+                "loss_total",
+                "loss_v_child_pos",
+                "loss_v_root_delta",
+                "loss_v_rot",
+                "loss_v_vel",
+                "loss_v_contact",
+                "loss_fk_pos",
+                "loss_pin_fk_pos",
+                "loss_pin_rot",
+                "loss_fk_vel",
+                "loss_fk_accel",
+                "loss_twin_total",
+                "loss_twin_chain",
+                "loss_twin_traj",
+            )
+            if k in avg_metrics
+        }
+        rec = {
+            "step": int(offending_step),
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+            "T": int(target_T_val),
+            "twin": bool(used_twin),
+            "non_finite": bool(non_finite),
+            "grad_norm": float(grad_norm_val) if math.isfinite(grad_norm_val) else str(grad_norm_val),
+            "spike_grad_thresh": float(spike_thresh),
+            "losses": loss_terms,
+            "clips": clips_meta,
+        }
+        out_dir.mkdir(parents=True, exist_ok=True)
+        with open(spikes_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec) + "\n")
+            f.flush()
+        clip_ids_preview = [c.get("clip_id", "?") for c in clips_meta[:8]]
+        more = f" (+{len(clips_meta) - 8} more)" if len(clips_meta) > 8 else ""
+        print(
+            f"[SPIKE SKIP step {offending_step:6d}] T={target_T_val:2d} twin={used_twin} "
+            f"non_finite={non_finite} gn={grad_norm_val:.2f} (thresh={spike_thresh:.2f}) | "
+            f"v_rot={avg_metrics.get('loss_v_rot', 0.0):.4f} v_vel={avg_metrics.get('loss_v_vel', 0.0):.4f} "
+            f"fk_vel={avg_metrics.get('loss_fk_vel', 0.0):.5f} fk_acc={avg_metrics.get('loss_fk_accel', 0.0):.5f} "
+            f"twin={avg_metrics.get('loss_twin_total', 0.0):.5f} | clips={clip_ids_preview}{more}"
+        )
+
+    # Optional step-0 baseline validation before any updates (useful with --init-from)
+    if args.val_step_zero and step == 0:
+        preview_path = monitor.staging_preview_path(0) if render_previews else None
+        with monitor.paused():
+            last_val_metrics = evaluate_zero_shot_val(
+                model=ema.ema,
+                val_clips=val_clips,
+                aug_cfg=aug_cfg,
+                device=device,
+                eval_T=min(16, args.temporal_max_T),
+                autopose_steps=6,
+                inbetween_steps=args.val_heun_steps,
+                preview_out=preview_path,
+                seed=args.seed,
+            )
+        print(
+            f"  [VAL step {0:6d}] "
+            f"inbetween_fk={last_val_metrics['inbetween_fk_mpjpe']:.4f} ({last_val_metrics['inbetween_fk_mpjpe_mm']:.1f}mm) | "
+            f"ib_accel={last_val_metrics['inbetween_accel_mm']:.2f}mm ({last_val_metrics['inbetween_accel_ratio']:.2f}x GT) | "
+            f"ap_pin={last_val_metrics['autopose_pinned_err']:.4f} ({last_val_metrics['autopose_pinned_err_mm']:.1f}mm) | "
+            f"ap_fk={last_val_metrics['autopose_fk_mpjpe']:.4f} ({last_val_metrics['autopose_fk_mpjpe_mm']:.1f}mm) | "
+            f"bl_drift={last_val_metrics['bone_len_drift']:.2e} | "
+            f"contact_acc={last_val_metrics['contact_acc']:.3f}"
+        )
+        monitor.record_val(0, last_val_metrics, preview_local=preview_path)
+        monitor.flush(0, best_val=best_val, plot=False)
 
     model.train()
     optimizer.zero_grad(set_to_none=True)
@@ -1363,7 +1528,9 @@ def _train(args: argparse.Namespace, ctx: dict[str, Any]) -> dict[str, Any]:
     accum_metrics_sum: dict[str, float] = {}
     accum_metrics_cnt: dict[str, int] = {}
     accum_used_twin = False
+    accum_non_finite = False
     accum_last_T = 1
+    accum_clips_meta: list[dict[str, Any]] = []
 
     while step < args.steps:
         step_sampler.set_epoch(epoch)
@@ -1375,6 +1542,7 @@ def _train(args: argparse.Namespace, ctx: dict[str, Any]) -> dict[str, Any]:
             use_twin = bool(micro_payload["use_twin"])
             target_T = int(micro_payload["target_T"])
             chunks = micro_payload["chunks"]
+            accum_clips_meta.extend(micro_payload.get("clip_meta", []))
             micro_met: dict[str, float] = {}
             for ch in chunks:
                 w_ch = float(ch["weight"])
@@ -1382,6 +1550,8 @@ def _train(args: argparse.Namespace, ctx: dict[str, Any]) -> dict[str, Any]:
                     cm = _backward_twin_chunk(ch, loss_scale=w_ch / float(grad_accum))
                 else:
                     cm = _backward_std_chunk(ch, loss_scale=w_ch / float(grad_accum))
+                if cm.pop("__non_finite__", 0.0) > 0.5:
+                    accum_non_finite = True
                 for k, v in cm.items():
                     micro_met[k] = micro_met.get(k, 0.0) + v * w_ch
 
@@ -1395,21 +1565,49 @@ def _train(args: argparse.Namespace, ctx: dict[str, Any]) -> dict[str, Any]:
             if accum_count < grad_accum:
                 continue
 
-            grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0).item())
-            optimizer.step()
-            optimizer.zero_grad(set_to_none=True)
-            scheduler.step()
-            raw_model = getattr(model, "_orig_mod", model)
-            ema.update(raw_model, step + 1)
+            max_clip = grad_clip if grad_clip > 0.0 else float("inf")
+            if accum_non_finite:
+                grad_norm = float("nan")
+            else:
+                grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), max_clip).item())
 
-            step += 1
             avg_met = {k: accum_metrics_sum[k] / accum_metrics_cnt[k] for k in accum_metrics_sum}
+            spike_guard_active = (spike_thresh > 0.0) and (
+                init_from_path is not None or step >= int(args.warmup_steps)
+            )
+            is_non_finite = accum_non_finite or (not math.isfinite(grad_norm))
+            is_spike = is_non_finite or (spike_guard_active and grad_norm > spike_thresh)
+
+            if is_spike:
+                if is_non_finite and not spike_guard_active:
+                    raise AssertionError(f"Non-finite loss/grad at step {step + 1} (gn={grad_norm})")
+                skipped_spikes += 1
+                optimizer.zero_grad(set_to_none=True)
+                step += 1
+                _log_skipped_spike(
+                    offending_step=step,
+                    target_T_val=accum_last_T,
+                    used_twin=accum_used_twin,
+                    non_finite=is_non_finite,
+                    grad_norm_val=grad_norm,
+                    avg_metrics=avg_met,
+                    clips_meta=accum_clips_meta,
+                )
+            else:
+                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
+                scheduler.step()
+                raw_model = getattr(model, "_orig_mod", model)
+                step += 1
+                ema.update(raw_model, step)
+
             last_metrics = {
                 "step": float(step),
                 "lr": float(scheduler.get_last_lr()[0]),
                 "T": float(accum_last_T),
                 "twin": float(accum_used_twin),
-                "grad_norm": grad_norm,
+                "grad_norm": grad_norm if math.isfinite(grad_norm) else -1.0,
+                "skipped_spikes": float(skipped_spikes),
                 **avg_met,
             }
             use_twin_log = accum_used_twin
@@ -1418,10 +1616,13 @@ def _train(args: argparse.Namespace, ctx: dict[str, Any]) -> dict[str, Any]:
             accum_metrics_sum = {}
             accum_metrics_cnt = {}
             accum_used_twin = False
+            accum_non_finite = False
+            accum_clips_meta = []
 
-            monitor.observe(step, last_metrics)
+            if not is_spike:
+                monitor.observe(step, last_metrics)
 
-            if step == 1 or step % args.log_every == 0 or step == args.steps:
+            if (not is_spike) and (step == 1 or step % args.log_every == 0 or step == args.steps):
                 twin_str = f" twin={last_metrics.get('loss_twin_total', 0.0):.4f}" if use_twin_log else ""
                 print(
                     f"[step {step:6d}/{args.steps}] T={target_T_log:2d} lr={last_metrics['lr']:.2e} "
@@ -1450,6 +1651,7 @@ def _train(args: argparse.Namespace, ctx: dict[str, Any]) -> dict[str, Any]:
                 print(
                     f"  [VAL step {step:6d}] "
                     f"inbetween_fk={last_val_metrics['inbetween_fk_mpjpe']:.4f} ({last_val_metrics['inbetween_fk_mpjpe_mm']:.1f}mm) | "
+                    f"ib_accel={last_val_metrics['inbetween_accel_mm']:.2f}mm ({last_val_metrics['inbetween_accel_ratio']:.2f}x GT) | "
                     f"ap_pin={last_val_metrics['autopose_pinned_err']:.4f} ({last_val_metrics['autopose_pinned_err_mm']:.1f}mm) | "
                     f"ap_fk={last_val_metrics['autopose_fk_mpjpe']:.4f} ({last_val_metrics['autopose_fk_mpjpe_mm']:.1f}mm) | "
                     f"bl_drift={last_val_metrics['bone_len_drift']:.2e} | "
@@ -1469,6 +1671,12 @@ def _train(args: argparse.Namespace, ctx: dict[str, Any]) -> dict[str, Any]:
                     with monitor.paused():
                         save_train_checkpoint(
                             out_dir, "best_val.pt", step, model, ema, optimizer, scheduler, best_val,
+                            {**last_metrics, **last_val_metrics},
+                        )
+                if args.save_val_checkpoints:
+                    with monitor.paused():
+                        save_train_checkpoint(
+                            out_dir, f"step_{step:06d}.pt", step, model, ema, optimizer, scheduler, best_val,
                             {**last_metrics, **last_val_metrics},
                         )
                 monitor.record_val(step, last_val_metrics, preview_local=preview_path)
@@ -1494,7 +1702,13 @@ def _train(args: argparse.Namespace, ctx: dict[str, Any]) -> dict[str, Any]:
         wandb_run.finish()
     monitor.close(step, best_val=best_val, state="finished")
 
-    summary = {"step": step, "best_val": best_val, "train": last_metrics, "val": last_val_metrics}
+    summary = {
+        "step": step,
+        "best_val": best_val,
+        "skipped_spikes": skipped_spikes,
+        "train": last_metrics,
+        "val": last_val_metrics,
+    }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return summary
 
@@ -1524,6 +1738,36 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--weight-decay", type=float, default=1e-2)
     p.add_argument("--warmup-steps", type=int, default=1000)
     p.add_argument("--ema-decay", type=float, default=0.999)
+    p.add_argument(
+        "--grad-clip",
+        type=float,
+        default=1.0,
+        help="Max global L2 gradient norm for clipping (<= 0 disables clipping; default 1.0).",
+    )
+    p.add_argument(
+        "--spike-grad-thresh",
+        type=float,
+        default=5.0,
+        help="Skip optimizer+EMA step when unclipped grad norm exceeds this threshold after warmup "
+        "(or from step 1 when --init-from is set). <= 0 disables spike skipping.",
+    )
+    p.add_argument(
+        "--init-from",
+        type=Path,
+        default=None,
+        help="Initialize model & EMA from checkpoint EMA (fallback to model) at step 0 with fresh "
+        "optimizer/LR schedule and fixed --ema-decay (disables from-scratch EMA warmup).",
+    )
+    p.add_argument(
+        "--save-val-checkpoints",
+        action="store_true",
+        help="Save <out>/step_{step:06d}.pt at every validation step without overwriting previous ones.",
+    )
+    p.add_argument(
+        "--val-step-zero",
+        action="store_true",
+        help="Run a baseline held-out validation at step 0 before the first optimizer update.",
+    )
     p.add_argument("--twin-prob", type=float, default=0.25, help="Probability of paired twin consistency batch.")
     p.add_argument("--biped-cap", type=float, default=0.42, help="Max biped share in morphology-balanced batches.")
     p.add_argument("--max-joints", type=int, default=96)
