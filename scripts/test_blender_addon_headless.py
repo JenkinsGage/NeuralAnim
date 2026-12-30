@@ -75,13 +75,8 @@ def main() -> None:
     props.ik_iters = 4
     props.seed = 42
 
-    # 1. Load ONNX DirectML Engine
-    res = bpy.ops.neural_anim.load_engine()
-    assert res == {"FINISHED"}
-    print(f"LOADED_EP={MANAGER.active_ep}")
-    assert MANAGER.active_ep == "DmlExecutionProvider", f"Expected DirectML, got {MANAGER.active_ep}"
-
-    # 2. Pin 5 body effectors & drag Hand_L inward/upward/forward
+    # 1. Pin 5 body effectors — engine must auto-start on first action with ZERO manual load call!
+    assert not MANAGER.sessions
     for pb in arm_obj.pose.bones:
         sel = pb.name in {"Head", "Hand_L", "Hand_R", "Foot_L", "Foot_R"}
         if hasattr(pb, "select"):
@@ -89,6 +84,8 @@ def main() -> None:
         else:
             pb.bone.select = sel
     assert bpy.ops.neural_anim.pin_selected() == {"FINISHED"}
+    print(f"AUTO_STARTED_EP={MANAGER.active_ep}")
+    assert MANAGER.active_ep == "DmlExecutionProvider", f"Expected DirectML, got {MANAGER.active_ep}"
 
     hand_pin = bpy.data.objects["NA_Pin_Hand_L"]
     hand_pin.location = hand_pin.location + Vector((-0.18, -0.18, 0.14))
@@ -149,9 +146,10 @@ def main() -> None:
     loop_ms = MANAGER.last_latency_ms
     print(f"BLENDER_SEAMLESS_LOOP: ms={loop_ms:.0f} | status={MANAGER.last_status}")
 
-    # Verify zero PyTorch was imported anywhere
+    # Verify zero PyTorch was imported anywhere and Stop Engine frees all sessions cleanly
     assert "torch" not in sys.modules
-    bpy.ops.neural_anim.unload_engine()
+    assert bpy.ops.neural_anim.stop_engine() == {"FINISHED"}
+    assert not MANAGER.sessions and not props.live_autopose
     print("BLENDER_53_END_TO_END_PASSED!")
 
 

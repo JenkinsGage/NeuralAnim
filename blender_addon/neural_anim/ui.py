@@ -29,6 +29,22 @@ def _poll_armature(_self, obj: bpy.types.Object) -> bool:
     return obj.type == "ARMATURE"
 
 
+def _on_live_autopose_update(self, context: bpy.types.Context) -> None:
+    """Auto-start & warm-prime the ONNX engine immediately when Live Viewport Drag is enabled."""
+    if not self.live_autopose:
+        return
+    arm_obj = resolve_target_armature(context)
+    if arm_obj is None:
+        return
+    try:
+        adapter, eng = MANAGER.get_autoposer(arm_obj, self)
+        p_cur, r_cur, _ = adapter.read_current_pose(arm_obj)
+        eng.prime_warm_start_from_pose(p_cur, r_cur)
+        MANAGER.last_status = f"Live ready ({eng.active_ep}, J={len(adapter.bone_names)})"
+    except Exception as exc:
+        MANAGER.last_status = f"Engine start failed: {exc}"
+
+
 class NeuralAnimSceneProperties(bpy.types.PropertyGroup):
     # Model & Engine
     onnx_dir: bpy.props.StringProperty(
@@ -83,6 +99,7 @@ class NeuralAnimSceneProperties(bpy.types.PropertyGroup):
         name="Live Viewport Drag",
         description="Continuously solve Auto-Poser (~6-12 ms) as you move NA_Pin_* handles in the 3D Viewport",
         default=False,
+        update=_on_live_autopose_update,
     )
     lock_root_rot: bpy.props.BoolProperty(
         name="Lock Root Orientation",
@@ -155,15 +172,18 @@ class NEURALANIM_PT_main_panel(bpy.types.Panel):
 
         # --- Engine & Rig Status ---
         box = layout.box()
-        box.label(text="Engine (Zero-PyTorch ONNX)", icon="PREFERENCES")
+        is_running = bool(MANAGER.sessions)
+        box.label(text="Engine (Auto-Starts on Action)", icon="PREFERENCES")
         box.prop(props, "onnx_dir", text="Models")
         row = box.row(align=True)
         row.prop(props, "prefer_gpu", toggle=True)
-        row.operator("neural_anim.load_engine", icon="PLAY")
-        row.operator("neural_anim.unload_engine", text="", icon="X")
+        stop_col = row.row(align=True)
+        stop_col.enabled = is_running
+        stop_col.operator("neural_anim.stop_engine", text="Stop Engine", icon="PAUSE")
 
         ep_icon = "CHECKMARK" if MANAGER.active_ep == "DmlExecutionProvider" else "INFO"
-        box.label(text=f"Backend: {MANAGER.active_ep}", icon=ep_icon)
+        ep_label = MANAGER.active_ep if is_running else "Standby (starts automatically)"
+        box.label(text=f"Backend: {ep_label}", icon=ep_icon)
         box.label(text=f"Status: {MANAGER.last_status}")
 
         box.separator()

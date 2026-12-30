@@ -86,36 +86,17 @@ def run_autopose_for_armature(
         MANAGER.is_solving = False
 
 
-class NEURALANIM_OT_load_engine(bpy.types.Operator):
-    bl_idname = "neural_anim.load_engine"
-    bl_label = "Load ONNX Engine"
-    bl_description = "Load FP16 ONNX models onto DirectML GPU (or CPU fallback) for the target armature"
+class NEURALANIM_OT_stop_engine(bpy.types.Operator):
+    bl_idname = "neural_anim.stop_engine"
+    bl_label = "Stop Engine"
+    bl_description = "Stop the ONNX DirectML engine, disable Live Drag, and free GPU memory"
 
     def execute(self, context: bpy.types.Context) -> set[str]:
-        arm_obj = resolve_target_armature(context)
-        if arm_obj is None:
-            self.report({"ERROR"}, "Select an Armature or set Target Armature first.")
-            return {"CANCELLED"}
-        try:
-            adapter, eng = MANAGER.get_autoposer(arm_obj, context.scene.neural_anim)
-            p_cur, r_cur, _ = adapter.read_current_pose(arm_obj)
-            eng.prime_warm_start_from_pose(p_cur, r_cur)
-            MANAGER.last_status = f"Loaded ({eng.active_ep}, J={len(adapter.bone_names)})"
-            self.report({"INFO"}, MANAGER.last_status)
-            return {"FINISHED"}
-        except Exception as exc:
-            self.report({"ERROR"}, f"Failed to load ONNX engine: {exc}")
-            return {"CANCELLED"}
-
-
-class NEURALANIM_OT_unload_engine(bpy.types.Operator):
-    bl_idname = "neural_anim.unload_engine"
-    bl_label = "Unload Engine"
-    bl_description = "Release cached ONNX DirectML sessions and free GPU memory"
-
-    def execute(self, context: bpy.types.Context) -> set[str]:
+        if hasattr(context.scene, "neural_anim"):
+            context.scene.neural_anim.live_autopose = False
         MANAGER.clear()
-        self.report({"INFO"}, "NeuralAnim engine unloaded.")
+        MANAGER.last_status = "Stopped"
+        self.report({"INFO"}, "NeuralAnim engine stopped and GPU memory released.")
         return {"FINISHED"}
 
 
@@ -150,6 +131,17 @@ class NEURALANIM_OT_pin_selected(bpy.types.Operator):
                     context.scene, arm_obj, name, pin_rot=bool(context.scene.neural_anim.pin_rotation)
                 )
                 created += 1
+        # Auto-start the DirectML engine on first pin so dragging is immediately responsive
+        if created > 0:
+            try:
+                _, eng = MANAGER.get_autoposer(arm_obj, context.scene.neural_anim)
+                p_cur, r_cur, _ = adapter.read_current_pose(arm_obj)
+                eng.prime_warm_start_from_pose(p_cur, r_cur)
+                MANAGER.last_status = f"Ready ({eng.active_ep}, J={len(adapter.bone_names)})"
+            except Exception as exc:
+                MANAGER.last_status = f"Engine start failed: {exc}"
+                self.report({"WARNING"}, f"Pinned {created} bone(s), but engine failed to start: {exc}")
+                return {"FINISHED"}
         self.report({"INFO"}, f"Pinned {created} bone(s) on '{arm_obj.name}'.")
         return {"FINISHED"}
 
@@ -431,8 +423,7 @@ class NEURALANIM_OT_generate_seamless_loop(bpy.types.Operator):
 
 
 CLASSES = (
-    NEURALANIM_OT_load_engine,
-    NEURALANIM_OT_unload_engine,
+    NEURALANIM_OT_stop_engine,
     NEURALANIM_OT_pin_selected,
     NEURALANIM_OT_unpin_selected,
     NEURALANIM_OT_clear_pins,
