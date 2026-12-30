@@ -1,0 +1,20 @@
+schema_version = "1.0.0"
+
+id = "neural_anim"
+version = "1.0.0"
+name = "NeuralAnim"
+tagline = "Topology-invariant AI Auto-Poser & In-Betweener (DirectML ONNX)"
+maintainer = "NeuralAnim"
+type = "add-on"
+
+tags = ["Animation", "Rigging"]
+blender_version_min = "5.0.0"
+license = ["SPDX:MIT"]
+platforms = ["windows-x64"]
+
+[build]
+paths_exclude_pattern = [
+  "__pycache__/",
+  "/*.pyc",
+  "/.git/",
+]

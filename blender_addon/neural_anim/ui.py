@@ -13,16 +13,16 @@ from .session_mgr import MANAGER
 
 
 def _default_onnx_dir() -> str:
-    # Check bundled `models/` next to addon first, then repo `outputs/onnx`
+    """Resolve bundled `models/` first (portable Extension), then dev repo `outputs/onnx`."""
     here = Path(__file__).resolve().parent
-    for cand in (
-        here / "models",
-        here.parents[1] / "outputs" / "onnx",
-        Path(r"J:\Projects\DL\NeuralAnim\outputs\onnx"),
-    ):
-        if (cand / "inbetween_fp16.onnx").exists():
-            return str(cand)
-    return str(here / "models")
+    bundled = here / "models"
+    if (bundled / "inbetween_fp16.onnx").exists():
+        return str(bundled)
+    if len(here.parents) >= 2:
+        dev_out = here.parents[1] / "outputs" / "onnx"
+        if (dev_out / "inbetween_fp16.onnx").exists():
+            return str(dev_out)
+    return str(bundled)
 
 
 def _poll_armature(_self, obj: bpy.types.Object) -> bool:
